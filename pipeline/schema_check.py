@@ -4,13 +4,16 @@ from pipeline.ingestion import (
     execute_query
 )
 
-from pipeline.snapshot_manager import validate_snapshot_id
+from pipeline.snapshot_manager import (
+    validate_snapshot_id,
+    validate_same_table_snapshots
+)
 
 from config.settings import snapshot_schema_table
 
 
 # ------------------------------------------------
-# 1. GET SCHEMA FOR A SNAPSHOT
+# 1. GET SNAPSHOT SCHEMA
 # ------------------------------------------------
 
 def get_snapshot_schema(snapshot_id):
@@ -20,30 +23,23 @@ def get_snapshot_schema(snapshot_id):
     schema_table = get_full_table_name(snapshot_schema_table)
 
     query = f"""
-        SELECT
-            column_name,
-            data_type
+        SELECT column_name, data_type
         FROM {schema_table}
         WHERE snapshot_id = '{snapshot_id}'
+        ORDER BY column_name
     """
 
     rows = execute_query(query)
 
-    schema = {}
-
-    for row in rows:
-
-        column_name = row[0]
-        data_type = row[1]
-
-        schema[column_name] = data_type
-
-    if not schema:
+    if not rows:
         raise ValueError(
-            f"No schema found for snapshot: {snapshot_id}"
+            f"No schema information found for snapshot: {snapshot_id}"
         )
 
-    return schema
+    return {
+        row[0]: row[1]
+        for row in rows
+    }
 
 
 # ------------------------------------------------
@@ -52,21 +48,14 @@ def get_snapshot_schema(snapshot_id):
 
 def normalize_data_type(data_type):
 
-    data_type = data_type.lower().strip()
+    if not data_type:
+        return ""
 
-    type_aliases = {
-        "int": "integer",
-        "long": "bigint",
-        "varchar": "string",
-        "text": "string",
-        "bool": "boolean"
-    }
-
-    return type_aliases.get(data_type, data_type)
+    return str(data_type).strip().upper()
 
 
 # ------------------------------------------------
-# 3. COMPARE TWO SNAPSHOT SCHEMAS
+# 3. COMPARE SNAPSHOT SCHEMAS
 # ------------------------------------------------
 
 def compare_snapshot_schemas(snapshot_id_1, snapshot_id_2):
@@ -79,110 +68,70 @@ def compare_snapshot_schemas(snapshot_id_1, snapshot_id_2):
             "Please provide two different snapshot IDs."
         )
 
+    # Ensure both snapshots belong to the same source table
+    snapshot_info = validate_same_table_snapshots(
+        snapshot_id_1,
+        snapshot_id_2
+    )
+
     schema_1 = get_snapshot_schema(snapshot_id_1)
     schema_2 = get_snapshot_schema(snapshot_id_2)
 
-    # Normalize column names for comparison.
-    columns_1 = {
-        column.lower(): {
-            "column_name": column,
-            "data_type": data_type
-        }
-        for column, data_type in schema_1.items()
-    }
+    columns_1 = set(schema_1.keys())
+    columns_2 = set(schema_2.keys())
 
-    columns_2 = {
-        column.lower(): {
-            "column_name": column,
-            "data_type": data_type
-        }
-        for column, data_type in schema_2.items()
-    }
+    added_columns = sorted(columns_2 - columns_1)
+    removed_columns = sorted(columns_1 - columns_2)
+    common_columns = sorted(columns_1 & columns_2)
 
-    names_1 = set(columns_1.keys())
-    names_2 = set(columns_2.keys())
-
-    added_columns = []
-    removed_columns = []
-    changed_datatypes = []
     unchanged_columns = []
+    changed_columns = []
 
-    # ------------------------------------------------
-    # 4. CHECK ADDED AND CHANGED COLUMNS
-    # ------------------------------------------------
+    # Compare data types of common columns
+    for column in common_columns:
 
-    for column in names_2:
+        old_type = normalize_data_type(schema_1[column])
+        new_type = normalize_data_type(schema_2[column])
 
-        if column not in names_1:
+        if old_type == new_type:
 
-            added_columns.append({
-                "column_name": columns_2[column]["column_name"],
-                "new_type": columns_2[column]["data_type"]
+            unchanged_columns.append({
+                "column_name": column,
+                "data_type": new_type
             })
 
         else:
 
-            old_type = columns_1[column]["data_type"]
-            new_type = columns_2[column]["data_type"]
-
-            if normalize_data_type(old_type) != normalize_data_type(new_type):
-
-                changed_datatypes.append({
-                    "column_name": columns_2[column]["column_name"],
-                    "old_type": old_type,
-                    "new_type": new_type
-                })
-
-            else:
-
-                unchanged_columns.append(
-                    columns_2[column]["column_name"]
-                )
-
-    # ------------------------------------------------
-    # 5. CHECK REMOVED COLUMNS
-    # ------------------------------------------------
-
-    for column in names_1:
-
-        if column not in names_2:
-
-            removed_columns.append({
-                "column_name": columns_1[column]["column_name"],
-                "old_type": columns_1[column]["data_type"]
+            changed_columns.append({
+                "column_name": column,
+                "previous_data_type": old_type,
+                "latest_data_type": new_type
             })
 
-    # ------------------------------------------------
-    # 6. GENERATE RESULT
-    # ------------------------------------------------
-
-    has_changes = bool(
-        added_columns
-        or removed_columns
-        or changed_datatypes
-    )
-
     return {
-        "snapshot_1": snapshot_id_1,
-        "snapshot_2": snapshot_id_2,
+        "source_table": snapshot_info["source_table"],
+
+        "snapshot_id_1": snapshot_id_1,
+        "snapshot_id_2": snapshot_id_2,
+
+        "total_columns_snapshot_1": len(columns_1),
+        "total_columns_snapshot_2": len(columns_2),
 
         "added_columns": added_columns,
         "removed_columns": removed_columns,
-        "changed_datatypes": changed_datatypes,
-        "unchanged_columns": sorted(unchanged_columns),
+        "changed_columns": changed_columns,
+        "unchanged_columns": unchanged_columns,
 
-        "has_changes": has_changes,
-
-        "total_changes": (
-            len(added_columns)
-            + len(removed_columns)
-            + len(changed_datatypes)
+        "has_schema_changes": bool(
+            added_columns
+            or removed_columns
+            or changed_columns
         )
     }
 
 
 # ------------------------------------------------
-# 7. RUN SCHEMA CHECK
+# 4. RUN SCHEMA CHECK
 # ------------------------------------------------
 
 def run_schema_check(snapshot_id_1, snapshot_id_2):

@@ -18,35 +18,52 @@ from config.settings import (
 
 
 # ------------------------------------------------
-# 1. GET DATASET TABLE
+# 1. GET SELECTED DATASET TABLE
 # ------------------------------------------------
 
-def get_dataset_table():
+def get_dataset_table(table_name=None):
 
-    return get_full_table_name(new_data_table)
+    table_name = table_name or new_data_table
+
+    return get_full_table_name(table_name)
 
 
 # ------------------------------------------------
 # 2. VALIDATE COLUMN NAME
 # ------------------------------------------------
 
-def get_valid_column(column_name):
+def get_valid_column(column_name, table_name=None):
 
-    schema = get_table_schema(new_data_table)
+    table_name = table_name or new_data_table
+
+    if not isinstance(column_name, str) or not column_name.strip():
+        raise ValueError("Column name cannot be empty.")
+
+    schema = get_table_schema(table_name)
 
     for column in schema:
 
-        if column["column_name"].lower() == column_name.lower():
+        if column["column_name"].lower() == column_name.strip().lower():
 
             return column["column_name"]
 
     raise ValueError(
-        f"Column '{column_name}' does not exist in the dataset."
+        f"Column '{column_name}' does not exist "
+        f"in table '{table_name}'."
     )
 
 
 # ------------------------------------------------
-# 3. EXECUTE SELECT QUERY
+# 3. QUOTE COLUMN NAME
+# ------------------------------------------------
+
+def quote_column(column_name):
+
+    return f"`{column_name.replace('`', '``')}`"
+
+
+# ------------------------------------------------
+# 4. EXECUTE SELECT QUERY
 # ------------------------------------------------
 
 def execute_select(query, parameters=None):
@@ -64,6 +81,9 @@ def execute_select(query, parameters=None):
 
         else:
             cursor.execute(query, parameters)
+
+        if cursor.description is None:
+            return []
 
         columns = [
             description[0]
@@ -87,14 +107,19 @@ def execute_select(query, parameters=None):
 
 
 # ------------------------------------------------
-# 4. GET ROW USING COLUMN VALUE
+# 5. GET ROW USING COLUMN VALUE
 # ------------------------------------------------
 
-def get_row(column_name, value):
+def get_row(column_name, value, table_name=None):
 
-    column = get_valid_column(column_name)
+    table_name = table_name or new_data_table
 
-    table = get_dataset_table()
+    column = get_valid_column(
+        column_name,
+        table_name
+    )
+
+    table = get_dataset_table(table_name)
 
     query = f"""
         SELECT *
@@ -107,15 +132,18 @@ def get_row(column_name, value):
 
 
 # ------------------------------------------------
-# 5. FILTER DATA
+# 6. FILTER DATA
 # ------------------------------------------------
 
 def filter_data(
     column_name,
     operator,
     value,
-    limit=20
+    limit=20,
+    table_name=None
 ):
+
+    table_name = table_name or new_data_table
 
     if (
         not isinstance(limit, int)
@@ -123,11 +151,16 @@ def filter_data(
         or not 1 <= limit <= 100
     ):
 
-        raise ValueError("Limit must be between 1 and 100.")
+        raise ValueError(
+            "Limit must be between 1 and 100."
+        )
 
-    column = get_valid_column(column_name)
+    column = get_valid_column(
+        column_name,
+        table_name
+    )
 
-    table = get_dataset_table()
+    table = get_dataset_table(table_name)
 
     allowed_operators = [
         "=",
@@ -143,7 +176,9 @@ def filter_data(
 
     if operator not in allowed_operators:
 
-        raise ValueError("Unsupported filter operator.")
+        raise ValueError(
+            "Unsupported filter operator."
+        )
 
     query = f"""
         SELECT *
@@ -156,14 +191,17 @@ def filter_data(
 
 
 # ------------------------------------------------
-# 6. AGGREGATE DATA
+# 7. AGGREGATE DATA
 # ------------------------------------------------
 
 def aggregate_data(
     aggregation,
     column_name=None,
-    group_by_column=None
+    group_by_column=None,
+    table_name=None
 ):
+
+    table_name = table_name or new_data_table
 
     aggregation = aggregation.upper().strip()
 
@@ -177,11 +215,27 @@ def aggregate_data(
 
     if aggregation not in allowed_aggregations:
 
-        raise ValueError("Unsupported aggregation.")
+        raise ValueError(
+            "Unsupported aggregation. "
+            "Use COUNT, SUM, AVG, MIN, or MAX."
+        )
 
-    table = get_dataset_table()
+    table = get_dataset_table(table_name)
 
-    if aggregation == "COUNT" and column_name is None:
+    # --------------------------------------------
+    # HANDLE COUNT(*)
+    # --------------------------------------------
+
+    if (
+        aggregation == "COUNT"
+        and (
+            column_name is None
+            or (
+                isinstance(column_name, str)
+                and column_name.strip() == "*"
+            )
+        )
+    ):
 
         metric = "COUNT(*)"
 
@@ -193,32 +247,42 @@ def aggregate_data(
                 f"{aggregation} requires a column name."
             )
 
-        column = get_valid_column(column_name)
+        # Validate the requested column
+        column = get_valid_column(
+            column_name,
+            table_name
+        )
 
-        metric = f"{aggregation}({quote_column(column)})"
+        metric = (
+            f"{aggregation}({quote_column(column)})"
+        )
+
+    # --------------------------------------------
+    # HANDLE GROUP BY
+    # --------------------------------------------
 
     if group_by_column:
 
-        group_column = get_valid_column(group_by_column)
+        group_column = get_valid_column(
+            group_by_column,
+            table_name
+        )
 
         query = f"""
             SELECT
                 {quote_column(group_column)} AS group_value,
                 {metric} AS result
-
             FROM {table}
-
             GROUP BY {quote_column(group_column)}
-
             ORDER BY result DESC
-
             LIMIT 100
         """
 
     else:
 
         query = f"""
-            SELECT {metric} AS result
+            SELECT
+                {metric} AS result
             FROM {table}
         """
 
@@ -226,38 +290,31 @@ def aggregate_data(
 
 
 # ------------------------------------------------
-# 7. GET DATASET INFORMATION
+# 8. GET SELECTED DATASET INFORMATION
 # ------------------------------------------------
 
-def get_dataset_info():
+def get_dataset_info(table_name=None):
+
+    table_name = table_name or new_data_table
 
     return {
 
-        "table_name": new_data_table,
+        "table_name": table_name,
 
         "total_records": get_table_row_count(
-            new_data_table
+            table_name
         ),
 
         "columns": get_table_schema(
-            new_data_table
+            table_name
         ),
 
         "preview": get_table_preview(
-            new_data_table,
+            table_name,
             limit=5
         )
 
     }
-
-
-# ------------------------------------------------
-# 8. HELPER: QUOTE COLUMN NAME
-# ------------------------------------------------
-
-def quote_column(column_name):
-
-    return f"`{column_name.replace('`', '``')}`"
 
 
 # ------------------------------------------------
@@ -322,7 +379,6 @@ def get_schema_tables():
         [schema_name]
     )
 
-    # Identify internal Databricks objects
     internal_tables = [
         table for table in all_tables
         if (
@@ -331,7 +387,6 @@ def get_schema_tables():
         )
     ]
 
-    # Exclude internal objects
     project_tables = [
         table for table in all_tables
         if (
@@ -356,4 +411,15 @@ def get_schema_tables():
 
         "excluded_internal_objects": internal_tables
 
+    }
+
+
+# ------------------------------------------------
+# 11. GET CURRENT DATASET INFORMATION
+# ------------------------------------------------
+
+def get_dataset_version(table_name=None):
+
+    return {
+        "current_dataset": table_name or new_data_table
     }

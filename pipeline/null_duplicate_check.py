@@ -9,10 +9,7 @@ from pipeline.snapshot_manager import (
     get_latest_snapshots
 )
 
-from config.settings import (
-    bronze_history_table,
-    snapshot_schema_table
-)
+from config.settings import snapshot_schema_table
 
 
 # ------------------------------------------------
@@ -20,6 +17,8 @@ from config.settings import (
 # ------------------------------------------------
 
 def get_snapshot_table():
+
+    from config.settings import bronze_history_table
 
     return get_full_table_name(bronze_history_table)
 
@@ -72,8 +71,12 @@ def check_null_values(snapshot_id):
         safe_column = f"`{column.replace('`', '``')}`"
 
         null_expressions.append(
-            f"SUM(CASE WHEN {safe_column} IS NULL "
-            f"THEN 1 ELSE 0 END) AS `{column}`"
+            f"""
+            SUM(
+                CASE WHEN {safe_column} IS NULL
+                THEN 1 ELSE 0 END
+            ) AS `{column}`
+            """
         )
 
     query = f"""
@@ -95,7 +98,7 @@ def check_null_values(snapshot_id):
 
     for index, column in enumerate(columns, start=1):
 
-        null_count = rows[0][index]
+        null_count = rows[0][index] or 0
 
         null_percentage = (
             null_count / total_rows
@@ -156,8 +159,11 @@ def check_duplicates(snapshot_id):
 
     rows = execute_query(query)
 
-    total_rows = rows[0][0]
-    duplicate_count = rows[0][1]
+    if not rows:
+        raise ValueError("Unable to check duplicate records.")
+
+    total_rows = rows[0][0] or 0
+    duplicate_count = rows[0][1] or 0
 
     return {
         "snapshot_id": snapshot_id,
@@ -172,6 +178,8 @@ def check_duplicates(snapshot_id):
 # ------------------------------------------------
 
 def run_null_duplicate_check(snapshot_id):
+
+    snapshot_id = validate_snapshot_id(snapshot_id)
 
     null_result = check_null_values(snapshot_id)
 
@@ -192,10 +200,9 @@ def run_null_duplicate_check(snapshot_id):
 # 6. COMPARE NULL VALUES BETWEEN LATEST SNAPSHOTS
 # ------------------------------------------------
 
-def compare_latest_snapshot_nulls():
+def compare_latest_snapshot_nulls(source_table=None):
 
-    # Get latest and previous snapshots
-    snapshots = get_latest_snapshots()
+    snapshots = get_latest_snapshots(source_table)
 
     if "message" in snapshots:
         return snapshots
@@ -206,11 +213,9 @@ def compare_latest_snapshot_nulls():
     latest_id = latest_snapshot["snapshot_id"]
     previous_id = previous_snapshot["snapshot_id"]
 
-    # Run null checks on both snapshots
     latest_result = check_null_values(latest_id)
     previous_result = check_null_values(previous_id)
 
-    # Convert results into dictionaries
     latest_nulls = {
         item["column_name"]: item["null_count"]
         for item in latest_result["null_results"]
@@ -221,14 +226,12 @@ def compare_latest_snapshot_nulls():
         for item in previous_result["null_results"]
     }
 
-    # Get all columns from both snapshots
     all_columns = sorted(
         set(latest_nulls) | set(previous_nulls)
     )
 
     comparison = []
 
-    # Compare null counts column by column
     for column in all_columns:
 
         previous_count = previous_nulls.get(column)
@@ -265,14 +268,14 @@ def compare_latest_snapshot_nulls():
             "status": status
         })
 
-    # Calculate total null cells across all columns
     previous_total = sum(previous_nulls.values())
     latest_total = sum(latest_nulls.values())
 
     total_difference = latest_total - previous_total
 
-    # Return comparison report
     return {
+        "source_table": snapshots["source_table"],
+
         "previous_snapshot_id": previous_id,
         "latest_snapshot_id": latest_id,
 

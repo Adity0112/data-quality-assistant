@@ -497,11 +497,103 @@ from agent.graph import graph
 # for row in result["details"][:10]:
 #     print(row)
 
-from pipeline.data_query import get_schema_tables
+# from pipeline.data_query import get_schema_tables
 
-result = get_schema_tables()
+# result = get_schema_tables()
 
-print("Total tables:", result["total_tables"])
+# print("Total tables:", result["total_tables"])
 
-for table in result["tables"]:
-    print(table)
+# for table in result["tables"]:
+#     print(table)
+
+
+
+from pipeline.data_query import (
+    aggregate_data,
+    get_dataset_info,
+    filter_data
+)
+
+from agent.graph import graph
+
+from langchain_core.messages import (
+    HumanMessage,
+    SystemMessage
+)
+
+
+# ============================================
+# TEST 1: COUNT(*) AGGREGATION
+# ============================================
+
+print("\n========== TEST 1: COUNT(*) ==========")
+
+result = aggregate_data(
+    aggregation="COUNT",
+    column_name="*",
+    table_name="gold_ticket_summary"
+)
+
+print("Aggregation Result:", result)
+
+
+# ============================================
+# TEST 2: DATASET INFORMATION
+# ============================================
+
+print("\n========== TEST 2: DATASET INFO ==========")
+
+result = get_dataset_info(
+    table_name="gold_ticket_summary"
+)
+
+print("Table:", result["table_name"])
+print("Total Records:", result["total_records"])
+print("Columns:", result["columns"])
+
+
+# ============================================
+# TEST 3: FILTER DATA
+# ============================================
+
+print("\n========== TEST 3: FILTER DATA ==========")
+
+result = filter_data(
+    column_name="priority",
+    operator="=",
+    value="high",
+    limit=5,
+    table_name="gold_ticket_summary"
+)
+
+print("Filtered Records:", result)
+
+
+# ============================================
+# TEST 4: LANGGRAPH AGENT
+# ============================================
+
+print("\n========== TEST 4: LANGGRAPH ==========")
+
+messages = [
+    SystemMessage(
+        content="ACTIVE_DATASET_CONTEXT: gold_ticket_summary"
+    ),
+    HumanMessage(
+        content="How many records are in my selected table?"
+    )
+]
+
+result = graph.invoke({
+    "messages": messages
+})
+
+print("\nAI Response:")
+print(result["messages"][-1].content)
+
+
+# ============================================
+# ALL TESTS COMPLETED
+# ============================================
+
+print("\n========== TESTING COMPLETED ==========")

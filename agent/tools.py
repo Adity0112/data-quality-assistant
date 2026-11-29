@@ -2,7 +2,7 @@
 from langchain_core.tools import tool
 
 # ------------------------------------------------
-# DATA QUALITY FUNCTIONS
+# PIPELINE IMPORTS
 # ------------------------------------------------
 
 from pipeline.null_duplicate_check import (
@@ -13,27 +13,19 @@ from pipeline.null_duplicate_check import (
 )
 
 from pipeline.schema_check import run_schema_check
+
 from pipeline.datatypecheck import run_datatype_check
-
-
-# ------------------------------------------------
-# SNAPSHOT FUNCTIONS
-# ------------------------------------------------
 
 from pipeline.snapshot_manager import (
     get_bronze_history,
-    validate_snapshot_id
+    validate_snapshot_id,
+    validate_same_table_snapshots
 )
 
 from pipeline.snapshot_comparison import (
     compare_snapshots,
     compare_latest_snapshots
 )
-
-
-# ------------------------------------------------
-# DATA QUERY FUNCTIONS
-# ------------------------------------------------
 
 from pipeline.data_query import (
     get_dataset_info,
@@ -44,41 +36,63 @@ from pipeline.data_query import (
     get_schema_tables
 )
 
+from pipeline.comparison import (
+    compare_record_counts,
+    get_comparable_schema,
+    validate_aggregated_table
+)
+
 
 # ================================================================
-# PART 1: DATA QUALITY TOOLS
+# 1. NULL CHECK TOOL
 # ================================================================
 
 @tool
 def null_check_tool(snapshot_id: str):
-    """Check null values in a specific snapshot using its snapshot UUID."""
+    """Check null values in a particular snapshot."""
     return check_null_values(snapshot_id)
 
 
+# ================================================================
+# 2. DUPLICATE CHECK TOOL
+# ================================================================
+
 @tool
 def duplicate_check_tool(snapshot_id: str):
-    """Check duplicate records in a specific snapshot using its snapshot UUID."""
+    """Check duplicate records in a particular snapshot."""
     return check_duplicates(snapshot_id)
 
 
+# ================================================================
+# 3. NULL AND DUPLICATE CHECK TOOL
+# ================================================================
+
 @tool
 def null_duplicate_tool(snapshot_id: str):
-    """Check both null values and duplicate records in a specific snapshot."""
+    """Perform null-value and duplicate-record checks on a snapshot."""
     return run_null_duplicate_check(snapshot_id)
 
 
+# ================================================================
+# 4. SCHEMA COMPARISON TOOL
+# ================================================================
+
 @tool
 def schema_check_tool(snapshot_id_1: str, snapshot_id_2: str):
-    """Compare the schemas of two snapshots using their UUIDs."""
+    """Compare the schemas of two snapshots of the same table."""
     return run_schema_check(snapshot_id_1, snapshot_id_2)
 
+
+# ================================================================
+# 5. DATATYPE COMPARISON TOOL
+# ================================================================
 
 @tool
 def datatype_check_tool(
     previous_snapshot_id: str,
     current_snapshot_id: str
 ):
-    """Compare datatypes between two snapshots using their UUIDs."""
+    """Compare column data types between two snapshots."""
     return run_datatype_check(
         previous_snapshot_id,
         current_snapshot_id
@@ -86,200 +100,357 @@ def datatype_check_tool(
 
 
 # ================================================================
-# PART 2: SNAPSHOT MANAGEMENT TOOLS
+# 6. SNAPSHOT HISTORY TOOL
 # ================================================================
 
 @tool
-def snapshot_history_tool():
-    """
-    Get all available snapshots.
+def snapshot_history_tool(source_table: str = ""):
+    """Get snapshot history, optionally filtered by source table."""
+    return get_bronze_history(source_table or None)
 
-    History is ordered newest first:
-    Snapshot 1 = Newest
-    Last snapshot = Oldest
-    """
-    return get_bronze_history()
 
+# ================================================================
+# 7. LATEST SNAPSHOT NULL COMPARISON TOOL
+# ================================================================
 
 @tool
-def compare_latest_nulls_tool():
-    """Compare null values between the latest and previous snapshots."""
-    return compare_latest_snapshot_nulls()
+def compare_latest_nulls_tool(source_table: str = ""):
+    """Compare null values between the latest two snapshots of a table."""
+    return compare_latest_snapshot_nulls(source_table or None)
 
+
+# ================================================================
+# 8. LATEST SNAPSHOT COMPARISON TOOL
+# ================================================================
 
 @tool
-def compare_latest_snapshots_tool():
-    """
-    Compare the latest and previous snapshots.
+def compare_latest_snapshots_tool(source_table: str = ""):
+    """Compare record counts, nulls, duplicates, schema and data types."""
+    return compare_latest_snapshots(source_table or None)
 
-    Checks records, null values, duplicates,
-    schema changes and datatype changes.
-    """
-    return compare_latest_snapshots()
 
+# ================================================================
+# 9. SNAPSHOT POSITION HELPER
+# ================================================================
+
+def is_snapshot_position(value: str) -> bool:
+
+    if not isinstance(value, str):
+        return False
+
+    value = value.strip().lower()
+
+    if value in ("latest", "oldest"):
+        return True
+
+    if value.isdigit():
+        return True
+
+    if value.startswith("snapshot "):
+        return value.replace("snapshot ", "").strip().isdigit()
+
+    return False
+
+
+# ================================================================
+# 10. SELECTED SNAPSHOT COMPARISON TOOL
+# ================================================================
 
 @tool
 def compare_selected_snapshots_tool(
     snapshot_1: str,
-    snapshot_2: str
+    snapshot_2: str,
+    source_table: str = ""
 ):
-    """
-    Compare any two snapshots.
+    """Compare two selected snapshots using positions or UUIDs."""
 
-    Accepts snapshot positions, latest, oldest or direct UUIDs.
-    Snapshot numbering is newest first.
-    """
+    snapshot_1 = str(snapshot_1).strip()
+    snapshot_2 = str(snapshot_2).strip()
 
-    history = get_bronze_history()
+    position_1 = is_snapshot_position(snapshot_1)
+    position_2 = is_snapshot_position(snapshot_2)
+
+    if (position_1 or position_2) and not source_table:
+        return {
+            "error": (
+                "Please provide the source table name "
+                "when selecting snapshots by position."
+            )
+        }
+
+    if not source_table:
+
+        try:
+            snapshot_1 = validate_snapshot_id(snapshot_1)
+            snapshot_2 = validate_snapshot_id(snapshot_2)
+
+            source_table = validate_same_table_snapshots(
+                snapshot_1,
+                snapshot_2
+            )
+
+        except Exception as error:
+            return {"error": str(error)}
+
+    history = get_bronze_history(source_table)
 
     if not history:
-        return {"error": "No snapshots found."}
+        return {
+            "error": f"No snapshots found for table: {source_table}"
+        }
 
     def resolve_snapshot(value):
 
-        value = str(value).strip().lower()
+        value = str(value).strip()
+        normalized = value.lower()
 
-        if value == "latest":
-            return history[0]["snapshot_id"]
+        if normalized == "latest":
+            index = 0
 
-        if value == "oldest":
-            return history[-1]["snapshot_id"]
+        elif normalized == "oldest":
+            index = len(history) - 1
 
-        if value.startswith("snapshot "):
-            value = value.replace("snapshot ", "", 1).strip()
+        elif normalized.startswith("snapshot "):
+            number = int(
+                normalized.replace("snapshot ", "").strip()
+            )
+            index = number - 1
 
-        try:
-            position = int(value)
+        elif normalized.isdigit():
+            number = int(normalized)
+            index = number - 1
 
-        except ValueError:
-            return validate_snapshot_id(value)
+        else:
 
-        if position < 1 or position > len(history):
-            raise ValueError(
-                f"Snapshot {position} does not exist. "
-                f"Only {len(history)} snapshots are available."
+            snapshot_id = validate_snapshot_id(value)
+
+            matching_snapshot = next(
+                (
+                    item for item in history
+                    if str(item["snapshot_id"]) == snapshot_id
+                ),
+                None
             )
 
-        return history[position - 1]["snapshot_id"]
+            if matching_snapshot is None:
+                raise ValueError(
+                    f"Snapshot {snapshot_id} does not belong "
+                    f"to table {source_table}."
+                )
 
-    snapshot_id_1 = resolve_snapshot(snapshot_1)
-    snapshot_id_2 = resolve_snapshot(snapshot_2)
+            return snapshot_id
 
-    return compare_snapshots(
-        snapshot_id_1,
-        snapshot_id_2
+        if index < 0 or index >= len(history):
+            raise ValueError(
+                f"Snapshot position {value} is not available. "
+                f"This table has {len(history)} snapshots."
+            )
+
+        return history[index]["snapshot_id"]
+
+    try:
+
+        resolved_snapshot_1 = resolve_snapshot(snapshot_1)
+        resolved_snapshot_2 = resolve_snapshot(snapshot_2)
+
+        validate_same_table_snapshots(
+            resolved_snapshot_1,
+            resolved_snapshot_2
+        )
+
+        return compare_snapshots(
+            resolved_snapshot_1,
+            resolved_snapshot_2
+        )
+
+    except Exception as error:
+        return {"error": str(error)}
+
+
+# ================================================================
+# 11. TABLE-TO-TABLE COMPARISON TOOL
+# ================================================================
+
+@tool
+def compare_tables_tool(table1: str, table2: str):
+    """Compare record counts and schemas of two Databricks tables."""
+
+    try:
+
+        count_comparison = compare_record_counts(
+            table1,
+            table2
+        )
+
+        schema_comparison = get_comparable_schema(
+            table1,
+            table2
+        )
+
+        return {
+            "table_1": table1,
+            "table_2": table2,
+            "record_count_comparison": count_comparison,
+            "schema_comparison": schema_comparison
+        }
+
+    except Exception as error:
+        return {"error": str(error)}
+
+
+# ================================================================
+# 12. AGGREGATION VALIDATION TOOL
+# ================================================================
+
+@tool
+def validate_aggregation_tool(
+    source_table: str,
+    gold_table: str,
+    group_columns: list[str],
+    gold_count_column: str = "total_tickets"
+):
+    """Validate a Gold aggregation against its source table."""
+
+    return validate_aggregated_table(
+        source_table,
+        gold_table,
+        group_columns,
+        gold_count_column
     )
 
 
 # ================================================================
-# PART 3: SQL DATA QUERY TOOLS
+# 13. DATASET INFORMATION TOOL
 # ================================================================
 
 @tool
-def dataset_info_tool():
+def dataset_info_tool(table_name: str = ""):
     """
-    Get information about the configured dataset:
-    table name, total records, columns, datatypes and sample records.
-    """
-    return get_dataset_info()
+    Get information about a selected Databricks table.
 
+    Pass the active selected table name.
+    If omitted, the configured default dataset is used.
+    """
+
+    return get_dataset_info(
+        table_name or None
+    )
+
+
+# ================================================================
+# 14. GET ROW TOOL
+# ================================================================
 
 @tool
-def get_row_tool(column_name: str, value: str):
-    """Retrieve records using an exact column value."""
-    return get_row(column_name, value)
+def get_row_tool(
+    column_name: str,
+    value: str,
+    table_name: str = ""
+):
+    """
+    Retrieve records matching a column and value
+    from the selected table.
+    """
 
+    return get_row(
+        column_name,
+        value,
+        table_name or None
+    )
+
+
+# ================================================================
+# 15. FILTER DATA TOOL
+# ================================================================
 
 @tool
 def filter_data_tool(
     column_name: str,
     operator: str,
     value: str,
-    limit: int = 20
+    limit: int = 20,
+    table_name: str = ""
 ):
     """
-    Filter dataset records using a column,
-    comparison operator and value.
+    Filter records from the selected table.
 
-    Supported operators: =, !=, >, >=, <, <=, LIKE.
+    Supports =, !=, >, >=, <, <= and LIKE.
     """
+
     return filter_data(
         column_name,
         operator,
         value,
-        limit
+        limit,
+        table_name or None
     )
 
+
+# ================================================================
+# 16. AGGREGATE DATA TOOL
+# ================================================================
 
 @tool
 def aggregate_data_tool(
     aggregation: str,
-    column_name: str = None,
-    group_by_column: str = None
+    column_name: str = "",
+    group_by_column: str = "",
+    table_name: str = ""
 ):
     """
-    Perform SQL aggregations on the current dataset.
+    Aggregate data from the selected table.
 
-    Supported aggregations: COUNT, SUM, AVG, MIN, MAX.
+    Supports COUNT, SUM, AVG, MIN and MAX.
     """
+
     return aggregate_data(
         aggregation,
-        column_name,
-        group_by_column
+        column_name or None,
+        group_by_column or None,
+        table_name or None
     )
 
 
+# ================================================================
+# 17. GET RECORD BY ID TOOL
+# ================================================================
+
 @tool
 def get_record_by_id_tool(row_id: str):
-    """Retrieve one complete record from bronze history using its unique row UUID."""
+    """Retrieve a record using its unique row ID."""
     return get_record_by_id(row_id)
 
 
 # ================================================================
-# PART 4: SCHEMA TABLE DISCOVERY TOOL
+# 18. SCHEMA TABLES TOOL
 # ================================================================
 
 @tool
 def schema_tables_tool():
-    """
-    Get all user-facing tables in the configured Databricks catalog and schema.
-
-    Use this tool when the user asks:
-    - How many tables are present in my schema?
-    - List all tables in my schema.
-    - What tables are available in my catalog?
-    - Show the total number of tables.
-    """
+    """Get available tables in the configured Databricks schema."""
     return get_schema_tables()
 
 
 # ================================================================
-# PART 5: REGISTER ALL TOOLS
+# REGISTER ALL TOOLS
 # ================================================================
 
 tools = [
-
-    # Data quality
     null_check_tool,
     duplicate_check_tool,
     null_duplicate_tool,
     schema_check_tool,
     datatype_check_tool,
-
-    # Snapshot management
     snapshot_history_tool,
     compare_latest_nulls_tool,
     compare_latest_snapshots_tool,
     compare_selected_snapshots_tool,
-
-    # SQL data querying
+    compare_tables_tool,
+    validate_aggregation_tool,
     dataset_info_tool,
     get_row_tool,
     filter_data_tool,
     aggregate_data_tool,
     get_record_by_id_tool,
-
-    # Schema discovery
     schema_tables_tool
-
 ]
