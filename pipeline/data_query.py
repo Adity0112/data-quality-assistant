@@ -44,7 +44,6 @@ def get_valid_column(column_name, table_name=None):
     for column in schema:
 
         if column["column_name"].lower() == column_name.strip().lower():
-
             return column["column_name"]
 
     raise ValueError(
@@ -107,7 +106,87 @@ def execute_select(query, parameters=None):
 
 
 # ------------------------------------------------
-# 5. GET ROW USING COLUMN VALUE
+# 5. BUILD FILTER CONDITION
+# ------------------------------------------------
+
+def build_filter_condition(
+    column_name,
+    operator,
+    value=None,
+    values=None
+):
+
+    operator = str(operator).upper().strip()
+
+    allowed_operators = [
+        "=",
+        "!=",
+        ">",
+        ">=",
+        "<",
+        "<=",
+        "LIKE",
+        "IN",
+        "IS NULL",
+        "IS NOT NULL"
+    ]
+
+    if operator not in allowed_operators:
+        raise ValueError("Unsupported filter operator.")
+
+    column_sql = quote_column(column_name)
+
+    # Handle NULL conditions
+    if operator == "IS NULL":
+        return f"{column_sql} IS NULL", []
+
+    if operator == "IS NOT NULL":
+        return f"{column_sql} IS NOT NULL", []
+
+    # Handle IN conditions
+    if operator == "IN":
+
+        if values is None:
+
+            if isinstance(value, (list, tuple)):
+                values = list(value)
+
+            elif isinstance(value, str):
+                values = [
+                    item.strip()
+                    for item in value.split(",")
+                    if item.strip()
+                ]
+
+            else:
+                values = [value]
+
+        if not values:
+            raise ValueError(
+                "At least one value is required for IN."
+            )
+
+        placeholders = ", ".join(
+            ["?"] * len(values)
+        )
+
+        condition = (
+            f"{column_sql} IN ({placeholders})"
+        )
+
+        return condition, list(values)
+
+    # Handle normal comparison conditions
+    if value is None:
+        raise ValueError("Filter value cannot be empty.")
+
+    condition = f"{column_sql} {operator} ?"
+
+    return condition, [value]
+
+
+# ------------------------------------------------
+# 6. GET ROW USING COLUMN VALUE
 # ------------------------------------------------
 
 def get_row(column_name, value, table_name=None):
@@ -132,7 +211,7 @@ def get_row(column_name, value, table_name=None):
 
 
 # ------------------------------------------------
-# 6. FILTER DATA
+# 7. FILTER DATA
 # ------------------------------------------------
 
 def filter_data(
@@ -145,15 +224,17 @@ def filter_data(
 
     table_name = table_name or new_data_table
 
-    if (
-        not isinstance(limit, int)
-        or isinstance(limit, bool)
-        or not 1 <= limit <= 100
-    ):
+    # Normalize limit safely
+    if isinstance(limit, bool):
+        limit = 20
 
-        raise ValueError(
-            "Limit must be between 1 and 100."
-        )
+    try:
+        limit = int(limit)
+    except (ValueError, TypeError):
+        limit = 20
+
+    # Keep sample retrieval between 1 and 100
+    limit = max(1, min(limit, 100))
 
     column = get_valid_column(
         column_name,
@@ -162,46 +243,41 @@ def filter_data(
 
     table = get_dataset_table(table_name)
 
-    allowed_operators = [
-        "=",
-        "!=",
-        ">",
-        ">=",
-        "<",
-        "<=",
-        "LIKE"
-    ]
-
-    operator = operator.upper().strip()
-
-    if operator not in allowed_operators:
-
-        raise ValueError(
-            "Unsupported filter operator."
-        )
+    condition, parameters = build_filter_condition(
+        column,
+        operator,
+        value
+    )
 
     query = f"""
         SELECT *
         FROM {table}
-        WHERE {quote_column(column)} {operator} ?
+        WHERE {condition}
         LIMIT {limit}
     """
 
-    return execute_select(query, [value])
+    return execute_select(query, parameters)
 
 
 # ------------------------------------------------
-# 7. AGGREGATE DATA
+# 8. AGGREGATE DATA WITH OPTIONAL FILTERING
 # ------------------------------------------------
 
 def aggregate_data(
     aggregation,
     column_name=None,
     group_by_column=None,
-    table_name=None
+    table_name=None,
+    filter_column=None,
+    filter_operator="=",
+    filter_value=None,
+    filter_values=None
 ):
 
     table_name = table_name or new_data_table
+
+    if not isinstance(aggregation, str):
+        raise ValueError("Invalid aggregation.")
 
     aggregation = aggregation.upper().strip()
 
@@ -214,7 +290,6 @@ def aggregate_data(
     ]
 
     if aggregation not in allowed_aggregations:
-
         raise ValueError(
             "Unsupported aggregation. "
             "Use COUNT, SUM, AVG, MIN, or MAX."
@@ -223,7 +298,7 @@ def aggregate_data(
     table = get_dataset_table(table_name)
 
     # --------------------------------------------
-    # HANDLE COUNT(*)
+    # BUILD AGGREGATION METRIC
     # --------------------------------------------
 
     if (
@@ -242,12 +317,10 @@ def aggregate_data(
     else:
 
         if not column_name:
-
             raise ValueError(
                 f"{aggregation} requires a column name."
             )
 
-        # Validate the requested column
         column = get_valid_column(
             column_name,
             table_name
@@ -258,7 +331,32 @@ def aggregate_data(
         )
 
     # --------------------------------------------
-    # HANDLE GROUP BY
+    # BUILD WHERE CONDITION
+    # --------------------------------------------
+
+    where_sql = ""
+    parameters = []
+
+    if filter_column:
+
+        valid_filter_column = get_valid_column(
+            filter_column,
+            table_name
+        )
+
+        condition, filter_parameters = build_filter_condition(
+            valid_filter_column,
+            filter_operator,
+            filter_value,
+            filter_values
+        )
+
+        where_sql = f"WHERE {condition}"
+
+        parameters.extend(filter_parameters)
+
+    # --------------------------------------------
+    # BUILD GROUP BY
     # --------------------------------------------
 
     if group_by_column:
@@ -273,6 +371,7 @@ def aggregate_data(
                 {quote_column(group_column)} AS group_value,
                 {metric} AS result
             FROM {table}
+            {where_sql}
             GROUP BY {quote_column(group_column)}
             ORDER BY result DESC
             LIMIT 100
@@ -284,13 +383,14 @@ def aggregate_data(
             SELECT
                 {metric} AS result
             FROM {table}
+            {where_sql}
         """
 
-    return execute_select(query)
+    return execute_select(query, parameters)
 
 
 # ------------------------------------------------
-# 8. GET SELECTED DATASET INFORMATION
+# 9. GET SELECTED DATASET INFORMATION
 # ------------------------------------------------
 
 def get_dataset_info(table_name=None):
@@ -318,17 +418,15 @@ def get_dataset_info(table_name=None):
 
 
 # ------------------------------------------------
-# 9. GET RECORD USING UNIQUE ROW ID
+# 10. GET RECORD USING UNIQUE ROW ID
 # ------------------------------------------------
 
 def get_record_by_id(row_id):
 
     try:
-
         row_id = str(uuid.UUID(row_id))
 
     except (ValueError, TypeError, AttributeError):
-
         raise ValueError("Invalid row ID.")
 
     history = get_full_table_name(
@@ -348,7 +446,6 @@ def get_record_by_id(row_id):
     )
 
     if not records:
-
         return {
             "message": "No record found for this row ID.",
             "row_id": row_id
@@ -358,7 +455,7 @@ def get_record_by_id(row_id):
 
 
 # ------------------------------------------------
-# 10. DISCOVER ALL TABLES IN THE SCHEMA
+# 11. DISCOVER ALL TABLES IN THE SCHEMA
 # ------------------------------------------------
 
 def get_schema_tables():
@@ -415,7 +512,7 @@ def get_schema_tables():
 
 
 # ------------------------------------------------
-# 11. GET CURRENT DATASET INFORMATION
+# 12. GET CURRENT DATASET INFORMATION
 # ------------------------------------------------
 
 def get_dataset_version(table_name=None):

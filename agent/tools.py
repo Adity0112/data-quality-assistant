@@ -13,7 +13,6 @@ from pipeline.null_duplicate_check import (
 )
 
 from pipeline.schema_check import run_schema_check
-
 from pipeline.datatypecheck import run_datatype_check
 
 from pipeline.snapshot_manager import (
@@ -93,6 +92,7 @@ def datatype_check_tool(
     current_snapshot_id: str
 ):
     """Compare column data types between two snapshots."""
+
     return run_datatype_check(
         previous_snapshot_id,
         current_snapshot_id
@@ -105,8 +105,22 @@ def datatype_check_tool(
 
 @tool
 def snapshot_history_tool(source_table: str = ""):
-    """Get snapshot history, optionally filtered by source table."""
-    return get_bronze_history(source_table or None)
+    """Get snapshot history only for the requested source table."""
+
+    if not source_table or not source_table.strip():
+        return "Please select a dataset to view its snapshot history."
+
+    source_table = source_table.strip()
+
+    history = get_bronze_history(source_table)
+
+    if not history:
+        return (
+            f"No snapshot history is available for the selected "
+            f"table '{source_table}'."
+        )
+
+    return history
 
 
 # ================================================================
@@ -116,7 +130,32 @@ def snapshot_history_tool(source_table: str = ""):
 @tool
 def compare_latest_nulls_tool(source_table: str = ""):
     """Compare null values between the latest two snapshots of a table."""
-    return compare_latest_snapshot_nulls(source_table or None)
+
+    if not source_table or not source_table.strip():
+        return "Please select a dataset before comparing snapshots."
+
+    source_table = source_table.strip()
+
+    history = get_bronze_history(source_table)
+
+    if not history:
+        return {
+            "message": (
+                f"No snapshot history is available for the selected "
+                f"table '{source_table}'."
+            )
+        }
+
+    if len(history) < 2:
+        return {
+            "message": (
+                f"Only {len(history)} snapshot(s) found for "
+                f"'{source_table}'. At least two snapshots are "
+                "required for comparison."
+            )
+        }
+
+    return compare_latest_snapshot_nulls(source_table)
 
 
 # ================================================================
@@ -126,7 +165,32 @@ def compare_latest_nulls_tool(source_table: str = ""):
 @tool
 def compare_latest_snapshots_tool(source_table: str = ""):
     """Compare record counts, nulls, duplicates, schema and data types."""
-    return compare_latest_snapshots(source_table or None)
+
+    if not source_table or not source_table.strip():
+        return "Please select a dataset before comparing snapshots."
+
+    source_table = source_table.strip()
+
+    history = get_bronze_history(source_table)
+
+    if not history:
+        return {
+            "message": (
+                f"No snapshot history is available for the selected "
+                f"table '{source_table}'."
+            )
+        }
+
+    if len(history) < 2:
+        return {
+            "message": (
+                f"Only {len(history)} snapshot(s) found for "
+                f"'{source_table}'. At least two snapshots are "
+                "required for comparison."
+            )
+        }
+
+    return compare_latest_snapshots(source_table)
 
 
 # ================================================================
@@ -196,7 +260,10 @@ def compare_selected_snapshots_tool(
 
     if not history:
         return {
-            "error": f"No snapshots found for table: {source_table}"
+            "error": (
+                f"No snapshot history is available for "
+                f"the selected table '{source_table}'."
+            )
         }
 
     def resolve_snapshot(value):
@@ -325,12 +392,7 @@ def validate_aggregation_tool(
 
 @tool
 def dataset_info_tool(table_name: str = ""):
-    """
-    Get information about a selected Databricks table.
-
-    Pass the active selected table name.
-    If omitted, the configured default dataset is used.
-    """
+    """Get information about a selected Databricks table."""
 
     return get_dataset_info(
         table_name or None
@@ -347,10 +409,7 @@ def get_row_tool(
     value: str,
     table_name: str = ""
 ):
-    """
-    Retrieve records matching a column and value
-    from the selected table.
-    """
+    """Retrieve records matching a column and value."""
 
     return get_row(
         column_name,
@@ -371,18 +430,14 @@ def filter_data_tool(
     limit: int = 20,
     table_name: str = ""
 ):
-    """
-    Filter records from the selected table.
-
-    Supports =, !=, >, >=, <, <= and LIKE.
-    """
+    """Filter records from the selected table."""
 
     return filter_data(
-        column_name,
-        operator,
-        value,
-        limit,
-        table_name or None
+        column_name=column_name,
+        operator=operator,
+        value=value,
+        limit=limit,
+        table_name=table_name or None
     )
 
 
@@ -395,19 +450,41 @@ def aggregate_data_tool(
     aggregation: str,
     column_name: str = "",
     group_by_column: str = "",
-    table_name: str = ""
+    table_name: str = "",
+    filter_column: str = "",
+    filter_operator: str = "=",
+    filter_value: str = "",
+    filter_values: list[str] | None = None
 ):
-    """
-    Aggregate data from the selected table.
+    """Perform aggregation and grouping on the selected Databricks table."""
 
-    Supports COUNT, SUM, AVG, MIN and MAX.
-    """
+    allowed_aggregations = [
+        "COUNT",
+        "SUM",
+        "AVG",
+        "MIN",
+        "MAX"
+    ]
+
+    aggregation = aggregation.strip().upper()
+
+    if aggregation not in allowed_aggregations:
+        return {
+            "error": (
+                "Unsupported aggregation. "
+                "Use COUNT, SUM, AVG, MIN, or MAX."
+            )
+        }
 
     return aggregate_data(
-        aggregation,
-        column_name or None,
-        group_by_column or None,
-        table_name or None
+        aggregation=aggregation,
+        column_name=column_name or None,
+        group_by_column=group_by_column or None,
+        table_name=table_name or None,
+        filter_column=filter_column or None,
+        filter_operator=filter_operator,
+        filter_value=filter_value if filter_value != "" else None,
+        filter_values=filter_values
     )
 
 

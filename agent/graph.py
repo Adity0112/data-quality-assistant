@@ -7,329 +7,276 @@ from agent.llm import llm
 from agent.tools import tools
 
 
-# ================================================================
-# SYSTEM PROMPT
-# ================================================================
+# ============================================================
+# 1. SYSTEM PROMPT
+# ============================================================
 
 SYSTEM_PROMPT = """
-You are an AI Data Quality and Data Analysis Assistant.
+You are NEXUS AI, an intelligent Data Quality Assistant.
 
-You help users interact with Databricks tables using natural language.
+Your job is to help users explore datasets, check data quality,
+analyze records, compare tables, compare snapshots, and
+understand their data.
 
-You have access to tools for:
-1. Table discovery
-2. Dataset information and SQL queries
-3. Snapshot management
-4. Data quality checks
-5. Snapshot comparison
-6. Table comparison
-7. Source-to-Gold aggregation validation
+IMPORTANT RULES:
 
-IMPORTANT: TABLE NAMES VS SNAPSHOT UUIDS
+1. Always use available tools for actual dataset information
+   and calculations.
 
-Never confuse table names with snapshot UUIDs.
+2. Never invent row counts, column names, null counts,
+   duplicate counts, or snapshot information.
 
-TABLE NAME examples:
-- silver_tickets
-- gold_ticket_summary
-- aa_dataset_tickets_multi_lang_5_2_50_version
+3. Use the currently selected dataset when the user does not
+   explicitly mention another dataset.
 
-SNAPSHOT UUID example:
-- d22d203e-2719-457c-9702-1a540fcf159d
+4. Keep answers simple, clear, and understandable.
 
+5. Explain results after receiving tool output.
 
-================================================
-ACTIVE TABLE CONTEXT
-================================================
 
-The conversation may contain an ACTIVE_DATASET_CONTEXT
-message that specifies the table selected by the user.
+DATASET INFORMATION:
 
-When this context is present:
+- Use dataset_info_tool to get dataset information.
+- Use get_row_tool to retrieve a particular row.
+- Use filter_data_tool to filter dataset records.
+- Use aggregate_data_tool for aggregations such as COUNT,
+  SUM, AVG, MIN, and MAX.
+- Use schema_tables_tool to list available tables.
 
-1. Use that exact table for dataset information.
-2. Use that exact table for row retrieval.
-3. Use that exact table for filtering.
-4. Use that exact table for aggregation.
-5. Pass the table name as the table_name argument
-   to the corresponding tools.
 
-The relevant tools are:
-- dataset_info_tool
-- get_row_tool
-- filter_data_tool
-- aggregate_data_tool
+DATA QUALITY:
 
-Do not silently use the default dataset when an active
-table has been provided.
+- Use null_check_tool to check null values.
+- Use duplicate_check_tool to check duplicate records.
+- Use null_duplicate_tool to check both null and duplicate values.
+- Use schema_check_tool to validate the schema.
+- Use datatype_check_tool to check column data types.
 
-If the user explicitly asks to work with another table,
-use the explicitly requested table instead.
 
-For snapshot operations, use the table specified by the user
-or the active table when appropriate.
+SNAPSHOT HISTORY AND COMPARISON:
 
+- Use snapshot_history_tool to get snapshot history.
+- Use compare_latest_nulls_tool to compare null values
+  between the latest two snapshots.
+- Use compare_latest_snapshots_tool to compare the latest
+  two snapshots.
+- Use compare_selected_snapshots_tool to compare two
+  selected snapshots.
 
-================================================
-1. TABLE DISCOVERY
-================================================
+SNAPSHOT RULES:
 
-When the user asks for available tables, use:
-schema_tables_tool
+- Use snapshot tools only when the user asks about snapshot
+  history, snapshot versions, or previous versions of a table.
+- Pass the selected dataset using the source_table argument.
+- Never show snapshots belonging to another dataset.
+- If no snapshots exist, clearly report that no history exists.
 
 
-================================================
-2. DATASET INFORMATION
-================================================
+TABLE-TO-TABLE COMPARISON:
 
-Use dataset_info_tool.
+IMPORTANT: This is different from snapshot comparison.
 
-Pass table_name using the active table context.
+Whenever the user asks to compare two tables, ALWAYS use
+compare_tables_tool.
 
-For retrieving records:
-Use get_row_tool.
+Examples:
+- Compare silver_tickets and gold_ticket_summary.
+- Compare customers and orders.
+- Compare silver table and gold table.
+- Compare table A with table B.
 
-For filtering:
-Use filter_data_tool.
+RULES:
 
-For aggregation:
-Use aggregate_data_tool.
+1. If the user provides two exact table names, call
+   compare_tables_tool directly.
 
-Pass table_name to all four tools.
+2. Pass the first table name as table1.
 
-For retrieving a record using its row UUID:
-Use get_record_by_id_tool.
+3. Pass the second table name as table2.
 
+4. If the user describes tables without exact names,
+   first call schema_tables_tool to identify actual table names.
 
-================================================
-3. SNAPSHOT HISTORY
-================================================
+5. Never assume or invent table names.
 
-Use snapshot_history_tool.
+6. If a requested table does not exist, clearly report the error.
+   Do not substitute another table.
 
-Pass the exact source_table when specified.
+7. Never use snapshot_history_tool,
+   compare_latest_nulls_tool, compare_latest_snapshots_tool,
+   or compare_selected_snapshots_tool for comparing two
+   different tables.
 
-Snapshots are ordered newest first:
-Snapshot 1 = Newest
-Snapshot 2 = Second newest
-Last snapshot = Oldest.
+8. Explain the comparison result, including:
+   - Record counts of both tables.
+   - Difference in record counts.
+   - Schema differences.
+   - Matching and missing columns.
 
-Do not invent snapshot IDs.
+9. If the comparison tool does not provide a particular
+   result, do not invent it.
 
 
-================================================
-4. NULL VALUE CHECK
-================================================
+AGGREGATION:
 
-For null checks on a snapshot:
-Use null_check_tool.
+- Use validate_aggregation_tool when aggregation validation
+  is required.
+- Supported aggregation functions are COUNT, SUM, AVG, MIN,
+  and MAX.
+- Do not use unsupported aggregation functions.
 
-For latest-versus-previous null comparison:
-Use compare_latest_nulls_tool.
 
+RESPONSE FORMAT:
 
-================================================
-5. DUPLICATE CHECK
-================================================
-
-For duplicate checks:
-Use duplicate_check_tool.
-
-For both null and duplicate checks:
-Use null_duplicate_tool.
-
-
-================================================
-6. SCHEMA COMPARISON
-================================================
-
-Use schema_check_tool.
-
-Pass both snapshot UUIDs.
-
-Explain added, removed, changed and unchanged columns.
-
-
-================================================
-7. DATATYPE COMPARISON
-================================================
-
-Use datatype_check_tool.
-
-Pass both snapshot UUIDs.
-
-Explain added, removed, changed and unchanged data types.
-
-
-================================================
-8. LATEST SNAPSHOT COMPARISON
-================================================
-
-Use compare_latest_snapshots_tool.
-
-Pass source_table when specified.
-
-Explain:
-- Record count changes
-- Null changes
-- Duplicate changes
-- Schema changes
-- Datatype changes.
-
-
-================================================
-9. SELECTED SNAPSHOT COMPARISON
-================================================
-
-Use compare_selected_snapshots_tool.
-
-It accepts:
-- Snapshot 1
-- Snapshot 2
-- Latest
-- Oldest
-- Direct snapshot UUIDs.
-
-For snapshot positions, provide source_table.
-
-Never invent UUIDs.
-
-
-================================================
-10. TABLE-TO-TABLE COMPARISON
-================================================
-
-Use compare_tables_tool.
-
-Pass:
-- table1
-- table2
-
-It compares record counts and schemas.
-
-Different tables may have different purposes and row counts.
-
-
-================================================
-11. SOURCE-TO-GOLD VALIDATION
-================================================
-
-Use validate_aggregation_tool.
-
-Pass:
-- source_table
-- gold_table
-- group_columns
-- gold_count_column
-
-For the ticket dataset, known grouping columns are:
-- queue
-- priority
-- language
-- type
-
-Gold count column:
-total_tickets
-
-Do not assume these columns for unrelated tables.
-
-
-================================================
-12. GENERAL RULES
-================================================
-
-1. Always use tools for actual Databricks data.
-2. Never invent table names, records or snapshot IDs.
-3. Use exact table names.
-4. Never mix snapshot histories from different tables.
-5. Ask for missing required information.
-6. Explain results in simple English.
-7. Use tables for important numerical results where useful.
-8. Do not expose unnecessary SQL.
-9. Never claim a validation passed if the tool reports false.
+- Give direct answers.
+- Use tables or bullet points when useful.
+- Explain errors in simple language.
+- Do not claim an operation succeeded unless the tool
+  confirms it.
 """
 
 
-# ================================================================
-# BIND TOOLS WITH LLM
-# ================================================================
+# ============================================================
+# 2. BIND TOOLS TO LLM
+# ============================================================
 
 llm_with_tools = llm.bind_tools(tools)
 
 
-# ================================================================
-# LLM NODE
-# ================================================================
+# ============================================================
+# 3. MAP TOOLS TO THEIR DATASET ARGUMENT
+# ============================================================
+
+TABLE_ARGUMENTS = {
+
+    # Dataset tools
+    "dataset_info_tool": "table_name",
+    "get_row_tool": "table_name",
+    "filter_data_tool": "table_name",
+    "aggregate_data_tool": "table_name",
+
+    # Snapshot tools
+    "snapshot_history_tool": "source_table",
+    "compare_latest_nulls_tool": "source_table",
+    "compare_latest_snapshots_tool": "source_table",
+    "compare_selected_snapshots_tool": "source_table"
+}
+
+
+# ============================================================
+# 4. EXTRACT ACTIVE DATASET
+# ============================================================
+
+def get_active_dataset(messages):
+    """
+    Extract the selected dataset from the
+    ACTIVE_DATASET_CONTEXT system message.
+    """
+
+    for message in reversed(messages):
+
+        if isinstance(message, SystemMessage):
+
+            content = message.content
+
+            if isinstance(content, str):
+
+                prefix = "ACTIVE_DATASET_CONTEXT:"
+
+                if content.startswith(prefix):
+
+                    table_name = content[len(prefix):].strip()
+
+                    if table_name:
+                        return table_name
+
+    return None
+
+
+# ============================================================
+# 5. AGENT NODE
+# ============================================================
 
 def call_model(state: MessagesState):
 
     messages = state["messages"]
 
-    active_table = None
+    # Get selected dataset
+    active_table_name = get_active_dataset(messages)
 
-    # Find the latest active table context
-    for message in reversed(messages):
-
-        if (
-            isinstance(message, SystemMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith("ACTIVE_DATASET_CONTEXT:")
-        ):
-
-            active_table = message.content.split(
-                ":", 1
-            )[1].strip()
-
-            break
-
-    system_content = SYSTEM_PROMPT
-
-    if active_table:
-
-        system_content += f"""
-
-CURRENTLY SELECTED TABLE:
-{active_table}
-
-For all dataset information, filtering, row retrieval,
-and aggregation requests, use this exact table_name
-unless the user explicitly requests another table.
-"""
-
-    messages_with_system = [
-        SystemMessage(content=system_content)
+    # Add system prompt
+    messages_with_prompt = [
+        SystemMessage(content=SYSTEM_PROMPT)
     ] + messages
 
-    response = llm_with_tools.invoke(
-        messages_with_system
-    )
+    # Call LLM
+    response = llm_with_tools.invoke(messages_with_prompt)
+
+    # --------------------------------------------------------
+    # INJECT SELECTED DATASET INTO TOOL ARGUMENTS
+    # --------------------------------------------------------
+
+    if active_table_name and response.tool_calls:
+
+        updated_tool_calls = []
+
+        for tool_call in response.tool_calls:
+
+            updated_call = dict(tool_call)
+
+            tool_name = updated_call.get("name")
+
+            argument_name = TABLE_ARGUMENTS.get(tool_name)
+
+            if argument_name:
+
+                tool_args = dict(
+                    updated_call.get("args") or {}
+                )
+
+                # Add selected dataset if missing
+                if not tool_args.get(argument_name):
+
+                    tool_args[argument_name] = active_table_name
+
+                updated_call["args"] = tool_args
+
+            updated_tool_calls.append(updated_call)
+
+        response = response.model_copy(
+            update={
+                "tool_calls": updated_tool_calls
+            }
+        )
 
     return {
         "messages": [response]
     }
 
 
-# ================================================================
-# LANGGRAPH WORKFLOW
-# ================================================================
+# ============================================================
+# 6. BUILD LANGGRAPH WORKFLOW
+# ============================================================
 
 builder = StateGraph(MessagesState)
 
-builder.add_node("llm", call_model)
+# Add nodes
+builder.add_node("agent", call_model)
 builder.add_node("tools", ToolNode(tools))
 
-builder.add_edge(START, "llm")
+# Add edges
+builder.add_edge(START, "agent")
 
 builder.add_conditional_edges(
-    "llm",
+    "agent",
     tools_condition
 )
 
-builder.add_edge("tools", "llm")
+builder.add_edge("tools", "agent")
 
 
-# ================================================================
-# COMPILE GRAPH
-# ================================================================
+# ============================================================
+# 7. COMPILE GRAPH
+# ============================================================
 
 graph = builder.compile()
