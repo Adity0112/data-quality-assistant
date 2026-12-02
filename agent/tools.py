@@ -1,5 +1,7 @@
 
 from langchain_core.tools import tool
+from pipeline.sql_executor import execute_sql_query
+from pipeline.ingestion import get_full_table_name
 
 # ------------------------------------------------
 # PIPELINE IMPORTS
@@ -508,6 +510,68 @@ def schema_tables_tool():
     return get_schema_tables()
 
 
+
+# ================================================================
+# 19. SQL QUERY EXECUTION TOOL
+# ================================================================
+
+@tool
+def execute_sql_tool(
+    query: str,
+    table_name: str = "",
+    limit: int = 500
+):
+    """
+    Execute a SQL query on Databricks.
+
+    Supports read queries such as SELECT, WHERE, JOIN,
+    GROUP BY, HAVING, ORDER BY, CTEs, subqueries and
+    window functions.
+
+    Use {table_name} in the query to refer to the
+    currently selected dataset.
+
+    Write operations are not enabled through this tool.
+    They require a separate explicit confirmation workflow.
+    """
+
+    try:
+
+        if not isinstance(query, str) or not query.strip():
+            return {"error": "Please provide a SQL query."}
+
+        # Replace the selected dataset placeholder safely.
+        if "{table_name}" in query:
+
+            if not table_name or not table_name.strip():
+                return {
+                    "error": (
+                        "No dataset is selected. "
+                        "Please select a dataset or provide a table name."
+                    )
+                }
+
+            full_table_name = get_full_table_name(
+                table_name.strip()
+            )
+
+            query = query.replace(
+                "{table_name}",
+                full_table_name
+            )
+
+        return execute_sql_query(
+            query=query,
+            confirmed=False,
+            limit=limit
+        )
+
+    except Exception as error:
+        return {
+            "error": str(error)
+        }
+
+
 # ================================================================
 # REGISTER ALL TOOLS
 # ================================================================
@@ -529,5 +593,6 @@ tools = [
     filter_data_tool,
     aggregate_data_tool,
     get_record_by_id_tool,
-    schema_tables_tool
+    schema_tables_tool,
+    execute_sql_tool
 ]

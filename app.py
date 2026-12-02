@@ -7,436 +7,486 @@ import ast
 import html
 from datetime import datetime
 
-
-from langchain_core.messages import (
-    HumanMessage,
-    AIMessage,
-    SystemMessage
-)
-
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from agent.graph import graph
-
+from pipeline.sql_executor import execute_sql_query
 from pipeline.data_query import (
     get_schema_tables,
     get_dataset_info,
     get_dataset_table,
     execute_select,
-    quote_column
+    quote_column,
 )
-
 
 # ============================================================
 # 1. PAGE CONFIGURATION
 # ============================================================
 
 st.set_page_config(
-    page_title="NEXUS AI | Data Quality Control Center",
+    page_title="NEXUS AI | Analytics Studio",
     page_icon="◈",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
+)
+
+SAMPLE_DATASET_LABEL = "Sample Tickets (Built-in)"
+
+# ============================================================
+# 2. THEME
+# ============================================================
+
+st.markdown(
+    """
+    <style>
+
+    /* MAIN APPLICATION */
+    .stApp {
+        background:
+            radial-gradient(circle at 12% 5%, #10243b 0%, transparent 32%),
+            radial-gradient(circle at 90% 12%, #082f49 0%, transparent 28%),
+            #080d18;
+        color: #e2e8f0;
+    }
+
+    [data-testid="stMainBlockContainer"] {
+        max-width: 1800px;
+        padding-top: 1.35rem;
+        padding-bottom: 2rem;
+    }
+
+    /* SIDEBAR */
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #071426, #020617);
+        border-right: 1px solid rgba(34,211,238,.22);
+    }
+
+    [data-testid="stSidebar"] * {
+        color: #e2e8f0;
+    }
+
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] h3 {
+        color: #F8FAFC !important;
+        font-weight: 700 !important;
+    }
+
+    /* SIDEBAR DATASET SELECTBOX */
+    [data-testid="stSidebar"] [data-baseweb="select"] > div {
+        background: #102B46 !important;
+        border: 1px solid #22D3EE !important;
+        border-radius: 9px !important;
+    }
+
+    [data-testid="stSidebar"] [data-baseweb="select"] *,
+    [data-testid="stSidebar"] [data-baseweb="select"] input {
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }
+
+    [data-testid="stSidebar"] [data-baseweb="select"] svg {
+        fill: #FFFFFF !important;
+    }
+
+    /* ACTIVE DATASET CODE BOX */
+    [data-testid="stSidebar"] [data-testid="stCode"],
+    [data-testid="stSidebar"] [data-testid="stCode"] pre {
+        background: #102B46 !important;
+        border: 1px solid #22D3EE !important;
+        border-radius: 9px !important;
+    }
+
+    [data-testid="stSidebar"] [data-testid="stCode"] code {
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+        font-weight: 700 !important;
+        overflow-wrap: anywhere !important;
+        white-space: pre-wrap !important;
+    }
+
+    /* SIDEBAR SYSTEM STATUS */
+    [data-testid="stSidebar"] [data-testid="stAlert"],
+    [data-testid="stSidebar"] [data-testid="stAlert"] > div {
+        background: #102B46 !important;
+        border: 1px solid #22D3EE !important;
+        border-radius: 9px !important;
+    }
+
+    [data-testid="stSidebar"] [data-testid="stAlert"] *,
+    [data-testid="stSidebar"] [data-testid="stAlert"] p {
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+        font-weight: 600 !important;
+    }
+
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] strong {
+        color: #67E8F9 !important;
+    }
+
+    /* HEADINGS */
+    h1, h2, h3, h4 {
+        color: #f8fafc !important;
+    }
+
+    p, label, .stCaption {
+        color: #cbd5e1;
+    }
+
+    /* HEADER */
+    .nexus-header {
+        display:flex;
+        justify-content:space-between;
+        align-items:center;
+        gap:18px;
+        padding:22px 25px;
+        margin-bottom:18px;
+        background:linear-gradient(
+            110deg,
+            rgba(8,47,73,.9),
+            rgba(15,23,42,.96),
+            rgba(23,37,84,.85)
+        );
+        border:1px solid rgba(34,211,238,.38);
+        border-radius:16px;
+        box-shadow:0 0 24px rgba(8,145,178,.12);
+    }
+
+    .nexus-brand {
+        display:flex;
+        align-items:center;
+        gap:16px;
+    }
+
+    .nexus-logo {
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        width:56px;
+        height:56px;
+        border-radius:14px;
+        background:linear-gradient(135deg,#083344,#172554);
+        border:1px solid #22d3ee;
+        color:#22d3ee;
+        font-size:30px;
+    }
+
+    .nexus-name {
+        font-size:28px;
+        font-weight:850;
+        letter-spacing:2px;
+        color:#f8fafc;
+    }
+
+    .nexus-subtitle {
+        margin-top:3px;
+        font-size:10px;
+        letter-spacing:2px;
+        color:#22d3ee;
+    }
+
+    .nexus-description {
+        margin-top:7px;
+        font-size:11px;
+        color:#cbd5e1;
+    }
+
+    .nexus-status {
+        text-align:right;
+        padding:10px 14px;
+        border-radius:10px;
+        background:rgba(6,78,59,.3);
+        border:1px solid rgba(52,211,153,.35);
+    }
+
+    .nexus-status-title {
+        color:#34d399;
+        font-size:11px;
+        font-weight:700;
+    }
+
+    .nexus-status-subtitle {
+        color:#cbd5e1;
+        font-size:10px;
+        margin-top:4px;
+    }
+
+    /* SECTION HEADINGS */
+    .section-kicker {
+        color:#22d3ee;
+        font-size:10px;
+        font-weight:700;
+        letter-spacing:2px;
+        margin-bottom:4px;
+    }
+
+    .section-title {
+        color:#f8fafc;
+        font-size:22px;
+        font-weight:750;
+    }
+
+    .section-caption {
+        color:#94a3b8;
+        font-size:12px;
+        margin-bottom:14px;
+    }
+
+    /* TABS */
+    .stTabs [data-baseweb="tab-list"] {
+        gap:9px;
+        border-bottom:1px solid rgba(34,211,238,.2);
+    }
+
+    .stTabs [data-baseweb="tab"] {
+        background:#111c2e;
+        border:1px solid rgba(148,163,184,.15);
+        border-radius:9px 9px 0 0;
+        padding:11px 18px;
+        color:#cbd5e1;
+    }
+
+    .stTabs [aria-selected="true"] {
+        background:#0c3044 !important;
+        border-bottom:2px solid #22d3ee !important;
+        color:#22d3ee !important;
+    }
+
+    /* METRICS */
+    [data-testid="stMetric"] {
+        background:rgba(15,23,42,.85);
+        border:1px solid rgba(34,211,238,.22);
+        border-radius:12px;
+        padding:14px;
+    }
+
+    [data-testid="stMetricLabel"] {
+        color:#cbd5e1;
+    }
+
+    [data-testid="stMetricValue"] {
+        color:#f8fafc;
+    }
+
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        border-color:rgba(34,211,238,.2) !important;
+        border-radius:12px !important;
+    }
+
+    /* =====================================================
+       ALL INPUT BOXES - BLUE BACKGROUND, WHITE TEXT
+    ===================================================== */
+
+    .stTextInput input,
+    .stTextArea textarea,
+    .stNumberInput input,
+    [data-testid="stChatInput"] textarea,
+    [data-testid="stDateInput"] input,
+    [data-testid="stTimeInput"] input {
+        background-color:#102B46 !important;
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+        caret-color:#22D3EE !important;
+        border:1px solid #22D3EE !important;
+        border-radius:9px !important;
+    }
+
+    /* SQL EDITOR */
+    .stTextArea textarea {
+        background:#102B46 !important;
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+        font-family:Consolas,monospace !important;
+        font-size:13px !important;
+    }
+
+    /* PLACEHOLDERS */
+    .stTextInput input::placeholder,
+    .stTextArea textarea::placeholder,
+    [data-testid="stChatInput"] textarea::placeholder {
+        color:#CBD5E1 !important;
+        -webkit-text-fill-color:#CBD5E1 !important;
+        opacity:1 !important;
+    }
+
+    /* CHAT INPUT */
+    [data-testid="stChatInput"] {
+        background:#102B46 !important;
+        border:1px solid #22D3EE !important;
+        border-radius:10px !important;
+    }
+
+    [data-testid="stChatInput"] textarea {
+        background:#102B46 !important;
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+    }
+
+    /* MAIN DROPDOWNS */
+    [data-baseweb="select"] > div {
+        background:#102B46 !important;
+        border:1px solid #22D3EE !important;
+        border-radius:9px !important;
+    }
+
+    [data-baseweb="select"] input,
+    [data-baseweb="select"] [role="combobox"],
+    [data-baseweb="select"] [role="combobox"] * {
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+    }
+
+    [data-baseweb="select"] svg {
+        fill:#FFFFFF !important;
+    }
+
+    /* DROPDOWN MENU */
+    [data-baseweb="popover"],
+    [data-baseweb="menu"],
+    [data-baseweb="popover"] > div {
+        background:#102B46 !important;
+    }
+
+    [data-baseweb="popover"] [role="option"],
+    [data-baseweb="menu"] [role="option"] {
+        background:#102B46 !important;
+        color:#FFFFFF !important;
+    }
+
+    [data-baseweb="popover"] [role="option"]:hover,
+    [data-baseweb="menu"] [role="option"]:hover {
+        background:#164E63 !important;
+        color:#FFFFFF !important;
+    }
+
+    /* =====================================================
+       IMPORTANT: STREAMLIT INFO / WARNING / SUCCESS BOXES
+       Fixes the pale yellow, pale blue and pale green boxes.
+    ===================================================== */
+
+    [data-testid="stAlert"],
+    [data-testid="stAlert"] > div {
+        background:#102B46 !important;
+        border:1px solid #22D3EE !important;
+        border-radius:10px !important;
+    }
+
+    [data-testid="stAlert"] *,
+    [data-testid="stAlert"] p,
+    [data-testid="stAlert"] span,
+    [data-testid="stAlert"] div {
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+    }
+
+    /* ALERT ICONS */
+    [data-testid="stAlert"] svg {
+        fill:#67E8F9 !important;
+        color:#67E8F9 !important;
+    }
+
+    /* CODE BOXES - ACTIVE DATASET AND SQL */
+    [data-testid="stCode"],
+    [data-testid="stCode"] pre,
+    [data-testid="stCode"] code {
+        background:#102B46 !important;
+        color:#FFFFFF !important;
+        -webkit-text-fill-color:#FFFFFF !important;
+        border-radius:9px !important;
+    }
+
+    /* INPUT FOCUS */
+    .stTextInput input:focus,
+    .stTextArea textarea:focus,
+    [data-testid="stChatInput"] textarea:focus {
+        border:1px solid #67E8F9 !important;
+        box-shadow:0 0 10px rgba(34,211,238,.35) !important;
+    }
+
+    /* BUTTONS */
+    .stButton > button,
+    .stDownloadButton > button {
+        background:linear-gradient(135deg,#0891b2,#2563eb);
+        color:white;
+        border:1px solid #22d3ee;
+        border-radius:9px;
+        font-weight:650;
+    }
+
+    .stButton > button:hover,
+    .stDownloadButton > button:hover {
+        border-color:#67e8f9;
+        box-shadow:0 0 14px rgba(34,211,238,.25);
+    }
+
+    /* CHAT MESSAGES */
+    [data-testid="stChatMessage"] {
+        background:rgba(15,23,42,.82);
+        border:1px solid rgba(34,211,238,.2);
+        border-radius:12px;
+        padding:12px;
+        margin-bottom:9px;
+    }
+
+    hr {
+        border-color:rgba(34,211,238,.22);
+    }
+
+    footer, #MainMenu {
+        visibility:hidden;
+    }
+
+    @media(max-width:700px) {
+        .nexus-header {
+            flex-direction:column;
+            align-items:flex-start;
+        }
+
+        .nexus-status {
+            text-align:left;
+            width:100%;
+        }
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
 # ============================================================
-# 2. SAMPLE DATASET
+# 3. SAMPLE DATA
 # ============================================================
-
-SAMPLE_DATASET_LABEL = "Sample Tickets (Built-in)"
-
 
 @st.cache_data
 def get_sample_data():
-
-    sample_data = [
-        {
-            "ticket_id": 1001,
-            "subject": "Unable to login",
-            "priority": "High",
-            "queue": "Technical Support",
-            "status": "Open",
-            "language": "English",
-            "created_date": "2026-11-01",
-            "resolution_time": 0,
-            "satisfaction_score": 2
-        },
-        {
-            "ticket_id": 1002,
-            "subject": "Payment failed",
-            "priority": "High",
-            "queue": "Billing and Payments",
-            "status": "Closed",
-            "language": "English",
-            "created_date": "2026-11-02",
-            "resolution_time": 45,
-            "satisfaction_score": 4
-        },
-        {
-            "ticket_id": 1003,
-            "subject": "Product information",
-            "priority": "Low",
-            "queue": "Sales and Pre-Sales",
-            "status": "Open",
-            "language": "English",
-            "created_date": "2026-11-03",
-            "resolution_time": 0,
-            "satisfaction_score": 3
-        },
-        {
-            "ticket_id": 1004,
-            "subject": "Account locked",
-            "priority": "Critical",
-            "queue": "Technical Support",
-            "status": "Pending",
-            "language": "French",
-            "created_date": "2026-11-04",
-            "resolution_time": 120,
-            "satisfaction_score": None
-        },
-        {
-            "ticket_id": 1005,
-            "subject": "Refund request",
-            "priority": "Medium",
-            "queue": "Billing and Payments",
-            "status": "Closed",
-            "language": "English",
-            "created_date": "2026-11-05",
-            "resolution_time": 60,
-            "satisfaction_score": 5
-        },
-        {
-            "ticket_id": 1006,
-            "subject": "Application error",
-            "priority": "High",
-            "queue": "Technical Support",
-            "status": "Open",
-            "language": "Spanish",
-            "created_date": "2026-11-06",
-            "resolution_time": 0,
-            "satisfaction_score": 2
-        },
-        {
-            "ticket_id": 1007,
-            "subject": "Invoice correction",
-            "priority": "Low",
-            "queue": "Billing and Payments",
-            "status": "Closed",
-            "language": "English",
-            "created_date": "2026-11-07",
-            "resolution_time": 30,
-            "satisfaction_score": 4
-        },
-        {
-            "ticket_id": 1008,
-            "subject": "Subscription issue",
-            "priority": "Medium",
-            "queue": "Sales and Pre-Sales",
-            "status": "Pending",
-            "language": "German",
-            "created_date": "2026-11-08",
-            "resolution_time": 90,
-            "satisfaction_score": 3
-        },
-        {
-            "ticket_id": 1009,
-            "subject": "Server unavailable",
-            "priority": "Critical",
-            "queue": "Technical Support",
-            "status": "Open",
-            "language": "English",
-            "created_date": "2026-11-09",
-            "resolution_time": 0,
-            "satisfaction_score": None
-        },
-        {
-            "ticket_id": 1010,
-            "subject": "Wrong transaction",
-            "priority": "High",
-            "queue": "Billing and Payments",
-            "status": "Closed",
-            "language": "French",
-            "created_date": "2026-11-10",
-            "resolution_time": 75,
-            "satisfaction_score": 1
-        },
-        {
-            "ticket_id": 1011,
-            "subject": "Product demo",
-            "priority": "Low",
-            "queue": "Sales and Pre-Sales",
-            "status": "Closed",
-            "language": "English",
-            "created_date": "2026-11-11",
-            "resolution_time": 25,
-            "satisfaction_score": 5
-        },
-        {
-            "ticket_id": 1012,
-            "subject": "Password reset",
-            "priority": "Medium",
-            "queue": "Technical Support",
-            "status": "Pending",
-            "language": "Spanish",
-            "created_date": "2026-11-12",
-            "resolution_time": 50,
-            "satisfaction_score": 3
-        },
-        {
-            "ticket_id": 1013,
-            "subject": "Duplicate charge",
-            "priority": "High",
-            "queue": "Billing and Payments",
-            "status": "Open",
-            "language": "English",
-            "created_date": "2026-11-13",
-            "resolution_time": 0,
-            "satisfaction_score": 2
-        },
-        {
-            "ticket_id": 1014,
-            "subject": "Feature request",
-            "priority": "Low",
-            "queue": "Sales and Pre-Sales",
-            "status": "Closed",
-            "language": "German",
-            "created_date": "2026-11-14",
-            "resolution_time": 40,
-            "satisfaction_score": 4
-        },
-        {
-            "ticket_id": 1015,
-            "subject": "Network issue",
-            "priority": "Critical",
-            "queue": "Technical Support",
-            "status": "Open",
-            "language": "English",
-            "created_date": "2026-11-15",
-            "resolution_time": 0,
-            "satisfaction_score": None
-        },
-        {
-            "ticket_id": 1016,
-            "subject": "Billing clarification",
-            "priority": "Medium",
-            "queue": "Billing and Payments",
-            "status": "Closed",
-            "language": "French",
-            "created_date": "2026-11-16",
-            "resolution_time": 35,
-            "satisfaction_score": 4
-        }
+    rows = [
+        [1001, "Unable to login", "High", "Technical Support", "Open", "English", "2026-11-01", 0, 2],
+        [1002, "Payment failed", "High", "Billing and Payments", "Closed", "English", "2026-11-02", 45, 4],
+        [1003, "Product information", "Low", "Sales and Pre-Sales", "Open", "English", "2026-11-03", 0, 3],
+        [1004, "Account locked", "Critical", "Technical Support", "Pending", "French", "2026-11-04", 120, None],
+        [1005, "Refund request", "Medium", "Billing and Payments", "Closed", "English", "2026-11-05", 60, 5],
+        [1006, "Application error", "High", "Technical Support", "Open", "Spanish", "2026-11-06", 0, 2],
+        [1007, "Invoice correction", "Low", "Billing and Payments", "Closed", "English", "2026-11-07", 30, 4],
+        [1008, "Subscription issue", "Medium", "Sales and Pre-Sales", "Pending", "German", "2026-11-08", 90, 3],
+        [1009, "Server unavailable", "Critical", "Technical Support", "Open", "English", "2026-11-09", 0, None],
+        [1010, "Wrong transaction", "High", "Billing and Payments", "Closed", "French", "2026-11-10", 75, 1],
+        [1011, "Product demo", "Low", "Sales and Pre-Sales", "Closed", "English", "2026-11-11", 25, 5],
+        [1012, "Password reset", "Medium", "Technical Support", "Pending", "Spanish", "2026-11-12", 50, 3],
+        [1013, "Duplicate charge", "High", "Billing and Payments", "Open", "English", "2026-11-13", 0, 2],
+        [1014, "Feature request", "Low", "Sales and Pre-Sales", "Closed", "German", "2026-11-14", 40, 4],
+        [1015, "Network issue", "Critical", "Technical Support", "Open", "English", "2026-11-15", 0, None],
+        [1016, "Billing clarification", "Medium", "Billing and Payments", "Closed", "French", "2026-11-16", 35, 4],
     ]
 
-    # Add one exact duplicate record for testing
-    sample_data.append(sample_data[0].copy())
+    columns = [
+        "ticket_id", "subject", "priority", "queue", "status",
+        "language", "created_date", "resolution_time", "satisfaction_score",
+    ]
 
-    return pd.DataFrame(sample_data)
+    df = pd.DataFrame(rows, columns=columns)
+    df = pd.concat([df, df.iloc[[0]]], ignore_index=True)
 
-
-# ============================================================
-# 3. DARK THEME
-# ============================================================
-
-st.markdown("""
-<style>
-
-.stApp {
-    background:
-        radial-gradient(circle at 10% 10%, #10243b 0%, transparent 35%),
-        radial-gradient(circle at 90% 20%, #082f49 0%, transparent 30%),
-        linear-gradient(135deg, #020617, #080f1e 55%, #020617);
-    color: #F8FAFC;
-}
-
-.stApp p,
-.stApp span,
-.stApp label,
-.stApp li,
-.stApp .stMarkdown {
-    color: #E2E8F0;
-}
-
-.stApp h1, .stApp h2, .stApp h3, .stApp h4 {
-    color: #F8FAFC;
-}
-
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #071426, #020617);
-    border-right: 1px solid rgba(34,211,238,0.25);
-}
-
-[data-testid="stSidebar"] p,
-[data-testid="stSidebar"] span,
-[data-testid="stSidebar"] label,
-[data-testid="stSidebar"] h1,
-[data-testid="stSidebar"] h2,
-[data-testid="stSidebar"] h3 {
-    color: #F1F5F9;
-}
-
-div[data-testid="stChatMessage"] {
-    background: rgba(15,23,42,0.85);
-    border: 1px solid rgba(34,211,238,0.25);
-    border-radius: 14px;
-    padding: 14px;
-    margin-bottom: 12px;
-}
-
-div[data-testid="stChatMessage"] p {
-    color: #F1F5F9;
-}
-
-[data-testid="stChatInput"] textarea {
-    color: #F8FAFC;
-    background: #0F172A;
-}
-
-.stButton > button {
-    background: linear-gradient(135deg,#0891B2,#2563EB);
-    color: white;
-    border: 1px solid #22D3EE;
-    border-radius: 9px;
-    font-weight: 600;
-}
-
-.stButton > button:hover {
-    border-color: #67E8F9;
-    box-shadow: 0 0 15px rgba(34,211,238,0.35);
-}
-
-.stSelectbox div[data-baseweb="select"] {
-    background: #0F172A;
-}
-
-.stSelectbox div[data-baseweb="select"] * {
-    color: #F8FAFC;
-}
-
-.stTextInput input,
-.stTextArea textarea {
-    background: #0F172A;
-    color: #F8FAFC;
-    border: 1px solid rgba(34,211,238,0.4);
-}
-
-[data-testid="stMetric"] {
-    background: rgba(15,23,42,0.85);
-    border: 1px solid rgba(34,211,238,0.25);
-    border-radius: 12px;
-    padding: 15px;
-}
-
-[data-testid="stMetricLabel"] {
-    color: #CBD5E1;
-}
-
-[data-testid="stMetricValue"] {
-    color: #F8FAFC;
-}
-
-[data-testid="stDataFrame"] {
-    border: 1px solid rgba(34,211,238,0.25);
-    border-radius: 10px;
-}
-
-hr {
-    border-color: rgba(34,211,238,0.3);
-}
-
-footer, #MainMenu {
-    visibility: hidden;
-}
-
-.nexus-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 20px;
-    padding: 23px 26px;
-    margin-bottom: 20px;
-    background: linear-gradient(
-        110deg,
-        rgba(8,47,73,0.85),
-        rgba(15,23,42,0.95),
-        rgba(23,37,84,0.85)
-    );
-    border: 1px solid rgba(34,211,238,0.45);
-    border-radius: 16px;
-    box-shadow: 0 0 25px rgba(8,145,178,0.15);
-}
-
-.nexus-brand {
-    display: flex;
-    align-items: center;
-    gap: 17px;
-}
-
-.nexus-logo {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 58px;
-    height: 58px;
-    border-radius: 14px;
-    background: linear-gradient(135deg,#083344,#172554);
-    border: 1px solid #22D3EE;
-    color: #22D3EE;
-    font-size: 32px;
-}
-
-.nexus-name {
-    font-size: 29px;
-    font-weight: 850;
-    letter-spacing: 2px;
-    color: #F8FAFC;
-}
-
-.nexus-subtitle {
-    margin-top: 4px;
-    font-size: 10px;
-    letter-spacing: 2px;
-    color: #22D3EE;
-}
-
-.nexus-description {
-    margin-top: 7px;
-    font-size: 11px;
-    color: #CBD5E1;
-}
-
-.nexus-status {
-    text-align: right;
-    padding: 11px 15px;
-    background: rgba(6,78,59,0.35);
-    border: 1px solid rgba(52,211,153,0.4);
-    border-radius: 10px;
-}
-
-.nexus-status-title {
-    color: #34D399;
-    font-size: 11px;
-    font-weight: 700;
-}
-
-.nexus-status-subtitle {
-    color: #CBD5E1;
-    font-size: 10px;
-    margin-top: 5px;
-}
-
-@media (max-width: 700px) {
-    .nexus-header {
-        flex-direction: column;
-        align-items: flex-start;
-    }
-
-    .nexus-status {
-        text-align: left;
-        width: 100%;
-    }
-}
-
-</style>
-""", unsafe_allow_html=True)
+    return df
 
 
 # ============================================================
@@ -447,63 +497,53 @@ defaults = {
     "chat_history": [],
     "langchain_messages": [],
     "table_names": [],
-    "selected_dataset": SAMPLE_DATASET_LABEL
+    "selected_dataset": SAMPLE_DATASET_LABEL,
+    "manual_sql_result": None,
+    "sql_editor_text": "",
 }
 
 for key, value in defaults.items():
-
     if key not in st.session_state:
         st.session_state[key] = value
 
 
 # ============================================================
-# 5. TABLE NAME EXTRACTION
+# 5. TABLE DISCOVERY
 # ============================================================
 
 def extract_table_names(result):
-
     names = []
 
-    def process(item):
-
+    def walk(item):
         if isinstance(item, str):
             names.append(item)
-            return
 
-        if isinstance(item, dict):
-
-            table_name = (
-                item.get("table_name")
-                or item.get("tableName")
-                or item.get("name")
-                or item.get("full_name")
+        elif isinstance(item, dict):
+            name = (
+                item.get("table_name") or item.get("tableName")
+                or item.get("name") or item.get("full_name")
                 or item.get("fullName")
             )
 
-            if table_name:
-                names.append(str(table_name))
+            if name:
+                names.append(str(name))
 
-            for key in ["tables", "data", "results", "items"]:
+            for key in ("tables", "data", "results", "items"):
                 if key in item:
-                    process(item[key])
+                    walk(item[key])
 
         elif isinstance(item, (list, tuple)):
-
             for value in item:
-                process(value)
+                walk(value)
 
-    process(result)
+    walk(result)
 
     cleaned = []
 
     for name in names:
-
         name = name.strip()
 
-        if not name:
-            continue
-
-        if name.endswith("___online_index_view"):
+        if not name or name.endswith("___online_index_view"):
             continue
 
         if name.startswith("event_log_"):
@@ -516,15 +556,12 @@ def extract_table_names(result):
 
 
 def refresh_tables():
-
     try:
-
-        result = get_schema_tables()
-
-        st.session_state.table_names = extract_table_names(result)
+        st.session_state.table_names = extract_table_names(
+            get_schema_tables()
+        )
 
     except Exception as error:
-
         st.session_state.table_names = []
         st.error(f"Unable to load Databricks tables: {error}")
 
@@ -533,52 +570,29 @@ def refresh_tables():
 # 6. DASHBOARD DATA LOADER
 # ============================================================
 
-@st.cache_data(ttl=25, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def load_dashboard_data(table_name):
 
-    # --------------------------------------------------------
-    # SAMPLE DATASET
-    # --------------------------------------------------------
-
     if table_name == SAMPLE_DATASET_LABEL:
-
         df = get_sample_data()
 
-        schema = []
-
-        for column in df.columns:
-
-            schema.append({
-                "column_name": column,
-                "data_type": str(df[column].dtype)
-            })
-
-        null_counts = {
-            column: int(count)
-            for column, count in df.isnull().sum().items()
-        }
-
-        total_nulls = sum(null_counts.values())
-
-        duplicate_count = int(df.duplicated().sum())
-
-        chart_column = "priority"
-
-        chart_data = (
-            df[chart_column]
-            .fillna("(NULL)")
-            .astype(str)
-            .value_counts()
-            .head(10)
-            .reset_index()
-        )
-
-        chart_data.columns = [
-            "category",
-            "record_count"
+        schema = [
+            {"column_name": col, "data_type": str(df[col].dtype)}
+            for col in df.columns
         ]
 
-        chart_data = chart_data.to_dict("records")
+        null_counts = {
+            col: int(count)
+            for col, count in df.isnull().sum().items()
+        }
+
+        chart_col = "priority"
+
+        chart_df = (
+            df[chart_col].fillna("(NULL)").astype(str)
+            .value_counts().head(10).rename_axis("category")
+            .reset_index(name="record_count")
+        )
 
         return {
             "table_name": table_name,
@@ -587,176 +601,111 @@ def load_dashboard_data(table_name):
             "schema": schema,
             "preview": df.to_dict("records"),
             "null_counts": null_counts,
-            "total_nulls": total_nulls,
-            "duplicate_count": duplicate_count,
+            "total_nulls": int(df.isnull().sum().sum()),
+            "duplicate_count": int(df.duplicated().sum()),
             "duplicate_error": None,
-            "chart_column": chart_column,
-            "chart_data": chart_data,
+            "chart_column": chart_col,
+            "chart_data": chart_df.to_dict("records"),
             "last_updated": datetime.now().strftime(
                 "%d %b %Y, %I:%M:%S %p"
             ),
-            "source": "sample"
+            "source": "sample",
         }
 
-    # --------------------------------------------------------
-    # DATABRICKS DATASET
-    # --------------------------------------------------------
-
     info = get_dataset_info(table_name)
-
     schema = info["columns"]
 
     full_table = get_dataset_table(table_name)
-
     total_rows = info["total_records"]
 
-    total_columns = len(schema)
-
-    # GET LATEST TABLE PREVIEW
-
-    preview_query = f"""
-        SELECT *
-        FROM {full_table}
-        LIMIT 100
-    """
-
-    preview = execute_select(preview_query)
-
-    # CALCULATE NULL VALUES
+    preview = execute_select(
+        f"SELECT * FROM {full_table} LIMIT 100"
+    )
 
     null_counts = {}
-
     total_nulls = 0
 
     if schema:
-
-        null_expressions = []
+        expressions = []
 
         for index, column in enumerate(schema):
-
-            column_name = column["column_name"]
-
-            null_expressions.append(
-                f"""
-                SUM(
-                    CASE
-                        WHEN {quote_column(column_name)} IS NULL
-                        THEN 1
-                        ELSE 0
-                    END
-                ) AS null_{index}
-                """
+            expressions.append(
+                f"SUM(CASE WHEN {quote_column(column['column_name'])} IS NULL "
+                f"THEN 1 ELSE 0 END) AS null_{index}"
             )
 
-        null_query = f"""
-            SELECT
-                {", ".join(null_expressions)}
-            FROM {full_table}
-        """
-
-        null_result = execute_select(null_query)
+        null_result = execute_select(
+            f"SELECT {', '.join(expressions)} FROM {full_table}"
+        )
 
         if null_result:
-
-            result_row = null_result[0]
-
             for index, column in enumerate(schema):
-
-                count = result_row.get(f"null_{index}") or 0
-
-                count = int(count)
+                count = int(
+                    null_result[0].get(f"null_{index}") or 0
+                )
 
                 null_counts[column["column_name"]] = count
-
                 total_nulls += count
-
-    # CALCULATE DUPLICATE ROWS
 
     duplicate_count = None
     duplicate_error = None
 
     if schema:
-
         try:
-
             group_columns = ", ".join(
                 quote_column(column["column_name"])
                 for column in schema
             )
 
             duplicate_query = f"""
-                SELECT
-                    COALESCE(SUM(duplicate_rows), 0)
-                    AS duplicate_count
+                SELECT COALESCE(SUM(duplicate_rows), 0) AS duplicate_count
                 FROM (
-                    SELECT
-                        COUNT(*) - 1 AS duplicate_rows
+                    SELECT COUNT(*) - 1 AS duplicate_rows
                     FROM {full_table}
                     GROUP BY {group_columns}
                     HAVING COUNT(*) > 1
                 ) duplicate_records
             """
 
-            duplicate_result = execute_select(
-                duplicate_query
-            )
+            duplicate_result = execute_select(duplicate_query)
 
             if duplicate_result:
-
                 duplicate_count = int(
                     duplicate_result[0]["duplicate_count"] or 0
                 )
 
         except Exception as error:
-
             duplicate_error = str(error)
-
-    # GENERATE CATEGORY DISTRIBUTION
 
     chart_column = None
 
     for column in schema:
-
-        data_type = column["data_type"].lower()
+        dtype = column["data_type"].lower()
 
         if any(
-            value in data_type
-            for value in [
-                "string",
-                "boolean",
-                "date",
-                "timestamp"
-            ]
+            token in dtype
+            for token in ("string", "boolean", "date", "timestamp")
         ):
-
             chart_column = column["column_name"]
             break
 
     if chart_column is None:
-
         for column in schema:
-
-            data_type = column["data_type"].lower()
+            dtype = column["data_type"].lower()
 
             if any(
-                value in data_type
-                for value in [
-                    "int",
-                    "bigint",
-                    "double",
-                    "float",
-                    "decimal",
-                    "smallint"
-                ]
+                token in dtype
+                for token in (
+                    "int", "bigint", "double", "float",
+                    "decimal", "smallint"
+                )
             ):
-
                 chart_column = column["column_name"]
                 break
 
     chart_data = []
 
     if chart_column:
-
         chart_query = f"""
             SELECT
                 COALESCE(
@@ -775,7 +724,7 @@ def load_dashboard_data(table_name):
     return {
         "table_name": table_name,
         "total_rows": total_rows,
-        "total_columns": total_columns,
+        "total_columns": len(schema),
         "schema": schema,
         "preview": preview,
         "null_counts": null_counts,
@@ -787,349 +736,211 @@ def load_dashboard_data(table_name):
         "last_updated": datetime.now().strftime(
             "%d %b %Y, %I:%M:%S %p"
         ),
-        "source": "databricks"
+        "source": "databricks",
     }
 
 
 # ============================================================
-# 7. DISPLAY DASHBOARD
+# 7. CHART HELPERS
 # ============================================================
 
-@st.fragment(run_every="30s")
-def render_dashboard(table_name):
+def style_figure(fig, height=380):
 
-    st.markdown("## ◈ DATASET OVERVIEW")
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(15,23,42,.8)",
+        font=dict(color="#F1F5F9"),
+        height=height,
+        margin=dict(l=15, r=15, t=55, b=45),
+        xaxis=dict(
+            gridcolor="rgba(148,163,184,.12)",
+            color="#CBD5E1"
+        ),
+        yaxis=dict(
+            gridcolor="rgba(148,163,184,.12)",
+            color="#CBD5E1"
+        ),
+    )
 
-    st.caption(f"Selected dataset: {table_name}")
+    return fig
+
+
+def display_dashboard(table_name):
+
+    st.markdown(
+        '<div class="section-kicker">WORKSPACE / OVERVIEW</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="section-title">Dataset overview</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="section-caption">Monitor table volume, structure, completeness and distribution.</div>',
+        unsafe_allow_html=True,
+    )
 
     try:
-
-        with st.spinner("Loading dataset..."):
-
+        with st.spinner("Loading selected dataset..."):
             data = load_dashboard_data(table_name)
 
-        # DASHBOARD STATUS
+        status_col, time_col = st.columns([2, 3])
 
-        col_status, col_time = st.columns([2, 2])
-
-        with col_status:
-
+        with status_col:
             if data["source"] == "sample":
-
-                st.markdown(
-                    "<span style='color:#FBBF24;'>● SAMPLE DATA</span>",
-                    unsafe_allow_html=True
-                )
-
+                st.warning("SAMPLE DATA · LOCAL PREVIEW")
             else:
+                st.success("LIVE DATA · DATABRICKS")
 
-                st.markdown(
-                    "<span style='color:#34D399;'>● LIVE DATA</span>",
-                    unsafe_allow_html=True
-                )
-
-        with col_time:
-
-            st.caption(
-                f"Last dashboard refresh: {data['last_updated']}"
-            )
+        with time_col:
+            st.caption(f"Last refreshed: {data['last_updated']}")
 
         if data["source"] == "sample":
-
             st.info(
-                "You are viewing built-in sample data. "
-                "This dataset is stored locally in the application "
+                "This built-in sample dataset is stored locally "
                 "and is not uploaded to Databricks."
             )
 
-        st.divider()
+        k1, k2, k3, k4 = st.columns(4)
 
-        # KPI METRICS
+        k1.metric("Total records", f"{data['total_rows']:,}")
+        k2.metric("Columns", f"{data['total_columns']:,}")
+        k3.metric("Null values", f"{data['total_nulls']:,}")
 
-        st.markdown("### ◈ TABLE STATISTICS")
+        k4.metric(
+            "Duplicate rows",
+            f"{data['duplicate_count']:,}"
+            if data["duplicate_count"] is not None
+            else "Unavailable",
+        )
 
-        c1, c2, c3, c4 = st.columns(4)
+        tab_overview, tab_preview, tab_schema, tab_quality = st.tabs(
+            ["Distribution", "Data preview", "Schema", "Data quality"]
+        )
 
-        with c1:
-            st.metric(
-                "Total Rows",
-                f"{data['total_rows']:,}"
-            )
+        with tab_overview:
 
-        with c2:
-            st.metric(
-                "Total Columns",
-                f"{data['total_columns']:,}"
-            )
+            left, right = st.columns(2)
 
-        with c3:
-            st.metric(
-                "Total Null Values",
-                f"{data['total_nulls']:,}"
-            )
+            chart_records = data.get("chart_data") or []
 
-        with c4:
-
-            if data["duplicate_count"] is not None:
-
-                st.metric(
-                    "Duplicate Rows",
-                    f"{data['duplicate_count']:,}"
-                )
-
-            else:
-
-                st.metric(
-                    "Duplicate Rows",
-                    "Unavailable"
-                )
-
-        st.divider()
-
-        # DASHBOARD TABS
-
-        overview_tab, preview_tab, schema_tab, quality_tab = st.tabs([
-            "📊 Overview",
-            "📋 Data Preview",
-            "🧱 Schema",
-            "🔍 Data Quality"
-        ])
-
-        # ----------------------------------------------------
-        # OVERVIEW TAB
-        # ----------------------------------------------------
-
-        with overview_tab:
-
-            st.markdown("### ◈ DATA DISTRIBUTION")
-
-            if data["chart_data"]:
-
-                chart_df = pd.DataFrame(data["chart_data"])
+            if chart_records:
+                chart_df = pd.DataFrame(chart_records)
 
                 labels = chart_df["category"].astype(str).tolist()
-
                 values = chart_df["record_count"].tolist()
 
-                chart_col1, chart_col2 = st.columns(2)
-
-                with chart_col1:
-
-                    st.markdown("**Bar Chart**")
-
-                    bar_fig = go.Figure()
-
-                    bar_fig.add_trace(
+                with left:
+                    fig = go.Figure(
                         go.Bar(
                             x=labels,
                             y=values,
-                            marker=dict(
-                                color=values,
-                                colorscale=[
-                                    [0, "#0891b2"],
-                                    [1, "#2563eb"]
-                                ],
-                                line=dict(
-                                    color="#22d3ee",
-                                    width=1
-                                )
-                            ),
+                            marker_color="#0891B2",
                             text=values,
-                            textposition="auto"
+                            textposition="auto",
                         )
                     )
 
-                    bar_fig.update_layout(
+                    fig.update_layout(
                         title=f"Records by {data['chart_column']}",
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        plot_bgcolor="rgba(15,23,42,0.85)",
-                        font=dict(color="#F1F5F9"),
-                        xaxis=dict(
-                            color="#E2E8F0",
-                            gridcolor="rgba(148,163,184,0.15)"
-                        ),
-                        yaxis=dict(
-                            title="Record Count",
-                            color="#E2E8F0",
-                            gridcolor="rgba(148,163,184,0.15)"
-                        ),
-                        height=380,
-                        margin=dict(l=15, r=15, t=55, b=50)
+                        yaxis_title="Records"
                     )
 
                     st.plotly_chart(
-                        bar_fig,
+                        style_figure(fig),
                         use_container_width=True,
-                        key=f"dashboard_bar_{table_name}"
+                        key=f"overview_bar_{table_name}"
                     )
 
-                with chart_col2:
-
-                    st.markdown("**Pie Chart**")
-
-                    pie_fig = go.Figure()
-
-                    pie_fig.add_trace(
+                with right:
+                    fig = go.Figure(
                         go.Pie(
                             labels=labels,
                             values=values,
-                            hole=0.4,
-                            textinfo="label+percent",
-                            marker=dict(
-                                colors=[
-                                    "#0891b2",
-                                    "#2563eb",
-                                    "#06b6d4",
-                                    "#8b5cf6",
-                                    "#14b8a6",
-                                    "#f59e0b",
-                                    "#ec4899",
-                                    "#64748b",
-                                    "#a855f7",
-                                    "#0d9488"
-                                ],
-                                line=dict(
-                                    color="#020617",
-                                    width=2
-                                )
-                            )
+                            hole=.48,
+                            textinfo="label+percent"
                         )
                     )
 
-                    pie_fig.update_layout(
-                        title=f"Distribution by {data['chart_column']}",
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        font=dict(color="#F8FAFC"),
-                        height=380,
-                        margin=dict(l=10, r=10, t=55, b=20)
+                    fig.update_layout(
+                        title=f"Share by {data['chart_column']}"
                     )
 
                     st.plotly_chart(
-                        pie_fig,
+                        style_figure(fig),
                         use_container_width=True,
-                        key=f"dashboard_pie_{table_name}"
+                        key=f"overview_pie_{table_name}"
                     )
 
-                st.caption(
-                    f"Charts are based on the top 10 values "
-                    f"of column: {data['chart_column']}."
-                )
-
             else:
-
                 st.info(
-                    "No suitable column was found for category charts."
+                    "No suitable category column was found "
+                    "for distribution charts."
                 )
 
-            # NULL DISTRIBUTION CHART
+            st.markdown("#### Null values by column")
 
-            st.markdown("### ◈ NULL VALUE DISTRIBUTION")
-
-            non_zero_nulls = {
-                key: value
-                for key, value in data["null_counts"].items()
-                if value > 0
+            nonzero = {
+                k: v
+                for k, v in data["null_counts"].items()
+                if v > 0
             }
 
-            if non_zero_nulls:
-
-                null_fig = go.Figure()
-
-                null_fig.add_trace(
+            if nonzero:
+                fig = go.Figure(
                     go.Bar(
-                        x=list(non_zero_nulls.keys()),
-                        y=list(non_zero_nulls.values()),
+                        x=list(nonzero.keys()),
+                        y=list(nonzero.values()),
                         marker_color="#F59E0B",
-                        text=list(non_zero_nulls.values()),
-                        textposition="auto"
+                        text=list(nonzero.values()),
+                        textposition="auto",
                     )
                 )
 
-                null_fig.update_layout(
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(15,23,42,0.85)",
-                    font=dict(color="#F1F5F9"),
-                    yaxis_title="Null Count",
-                    height=350
-                )
+                fig.update_layout(yaxis_title="Null count")
 
                 st.plotly_chart(
-                    null_fig,
+                    style_figure(fig, 330),
                     use_container_width=True,
-                    key=f"null_chart_{table_name}"
+                    key=f"nulls_{table_name}"
                 )
 
             else:
+                st.success("No null values found.")
 
-                st.success("No null values found in this table.")
+        with tab_preview:
 
-        # ----------------------------------------------------
-        # DATA PREVIEW TAB
-        # ----------------------------------------------------
+            preview_df = pd.DataFrame(data.get("preview") or [])
 
-        with preview_tab:
-
-            st.markdown("### ◈ TABLE RECORDS")
-
-            if data["source"] == "sample":
-
-                st.caption(
-                    "Built-in sample ticket dataset. "
-                    "All sample records are displayed below."
-                )
-
-            else:
-
-                st.caption(
-                    "Showing up to 100 records from the selected table."
-                )
-
-            if data["preview"]:
-
-                preview_df = pd.DataFrame(data["preview"])
-
+            if not preview_df.empty:
                 st.dataframe(
                     preview_df,
                     use_container_width=True,
                     hide_index=True,
-                    height=450
+                    height=430
                 )
 
-                st.caption(
-                    f"Showing {len(preview_df)} records."
-                )
-
-                # DOWNLOAD DATASET
-
-                csv_data = preview_df.to_csv(index=False).encode("utf-8")
+                st.caption(f"Showing {len(preview_df)} records.")
 
                 st.download_button(
-                    "⬇ Download Table as CSV",
-                    data=csv_data,
-                    file_name="nexus_sample_or_table_data.csv",
-                    mime="text/csv"
+                    "Download preview CSV",
+                    preview_df.to_csv(index=False).encode("utf-8"),
+                    file_name="nexus_table_preview.csv",
+                    mime="text/csv",
+                    key=f"preview_download_{table_name}",
                 )
 
             else:
+                st.info("No records returned for this table.")
 
-                st.info("The selected table contains no records.")
+        with tab_schema:
 
-        # ----------------------------------------------------
-        # SCHEMA TAB
-        # ----------------------------------------------------
+            schema_df = pd.DataFrame(data["schema"])
 
-        with schema_tab:
-
-            st.markdown("### ◈ TABLE STRUCTURE")
-
-            if data["schema"]:
-
-                schema_df = pd.DataFrame(data["schema"])
-
-                schema_df.columns = [
-                    "Column Name",
-                    "Data Type"
-                ]
+            if not schema_df.empty:
+                schema_df.columns = ["Column name", "Data type"]
 
                 st.dataframe(
                     schema_df,
@@ -1137,71 +948,35 @@ def render_dashboard(table_name):
                     hide_index=True
                 )
 
-                st.metric(
-                    "Total Columns",
-                    len(data["schema"])
-                )
-
             else:
+                st.info("Schema information is unavailable.")
 
-                st.info("No schema information available.")
+        with tab_quality:
 
-        # ----------------------------------------------------
-        # DATA QUALITY TAB
-        # ----------------------------------------------------
+            total_cells = data["total_rows"] * data["total_columns"]
 
-        with quality_tab:
-
-            st.markdown("### ◈ DATA QUALITY REPORT")
-
-            total_cells = (
-                data["total_rows"] * data["total_columns"]
+            completeness = (
+                (total_cells - data["total_nulls"]) / total_cells * 100
+                if total_cells else 100.0
             )
-
-            if total_cells > 0:
-
-                completeness = (
-                    (total_cells - data["total_nulls"])
-                    / total_cells
-                ) * 100
-
-            else:
-
-                completeness = 100.0
 
             q1, q2 = st.columns(2)
 
-            with q1:
-
-                st.metric(
-                    "Data Completeness",
-                    f"{completeness:.2f}%"
-                )
-
-            with q2:
-
-                st.metric(
-                    "Null Values",
-                    f"{data['total_nulls']:,}"
-                )
+            q1.metric("Data completeness", f"{completeness:.2f}%")
+            q2.metric("Missing values", f"{data['total_nulls']:,}")
 
             st.progress(
                 max(0.0, min(completeness / 100, 1.0))
             )
 
-            st.markdown("#### Null Values by Column")
+            null_df = pd.DataFrame(
+                [
+                    {"Column": col, "Null count": count}
+                    for col, count in data["null_counts"].items()
+                ]
+            )
 
-            if data["null_counts"]:
-
-                null_df = pd.DataFrame([
-                    {
-                        "Column": column,
-                        "Null Count": count
-                    }
-                    for column, count
-                    in data["null_counts"].items()
-                ])
-
+            if not null_df.empty:
                 st.dataframe(
                     null_df,
                     use_container_width=True,
@@ -1210,40 +985,248 @@ def render_dashboard(table_name):
 
             if data["duplicate_count"] is not None:
 
-                st.markdown("#### Duplicate Records")
-
                 if data["duplicate_count"] == 0:
-
                     st.success("No duplicate rows detected.")
 
                 else:
-
                     st.warning(
                         f"{data['duplicate_count']:,} duplicate rows detected."
                     )
 
             elif data["duplicate_error"]:
-
                 st.warning(
-                    "Duplicate calculation was unavailable. "
-                    "The table may contain data types that cannot "
-                    "be grouped by in the current query."
+                    "Duplicate calculation was unavailable for this table."
                 )
 
     except Exception as error:
 
-        st.error(
-            f"Unable to load dashboard data: {error}"
-        )
+        st.error(f"Unable to load dashboard data: {error}")
 
         st.info(
             "Check your Databricks connection, table permissions, "
-            "and selected table name."
+            "and selected table."
         )
 
 
 # ============================================================
-# 8. CHAT CHART HELPERS
+# 8. SQL RESULTS + VISUALIZATION
+# ============================================================
+
+def display_sql_results(result, key_prefix="sql_result"):
+
+    if not isinstance(result, dict):
+        st.error("The SQL executor returned an unexpected result.")
+        return
+
+    status = str(result.get("status", "")).upper()
+
+    if status == "SUCCESS":
+
+        records = result.get("records") or []
+        columns = result.get("columns") or []
+        returned = result.get("returned_rows", len(records))
+
+        a, b, c = st.columns(3)
+
+        a.metric("Rows returned", f"{returned:,}")
+        b.metric("Query type", result.get("query_type", "READ"))
+
+        elapsed = result.get("execution_time_seconds")
+
+        c.metric(
+            "Execution time",
+            f"{elapsed:.2f}s"
+            if isinstance(elapsed, (int, float))
+            else "—"
+        )
+
+        if result.get("query"):
+            with st.expander("View executed SQL"):
+                st.code(result["query"], language="sql")
+
+        if records:
+
+            df = pd.DataFrame(records)
+
+            if columns:
+                df = df.reindex(columns=columns)
+
+            st.dataframe(
+                df,
+                use_container_width=True,
+                hide_index=True,
+                height=380
+            )
+
+            st.download_button(
+                "Download query results (CSV)",
+                df.to_csv(index=False).encode("utf-8"),
+                file_name="nexus_query_results.csv",
+                mime="text/csv",
+                key=f"{key_prefix}_download",
+            )
+
+            display_query_visualization(
+                result,
+                key_prefix=f"{key_prefix}_visual"
+            )
+
+        else:
+            st.info(
+                "Query completed successfully but returned no rows."
+            )
+
+        if result.get("truncated"):
+            st.warning(
+                "The returned results were limited. "
+                "Add a WHERE clause or reduce the result size."
+            )
+
+    elif status == "CONFIRMATION_REQUIRED":
+
+        st.warning(
+            result.get(
+                "message",
+                "This operation requires confirmation."
+            )
+        )
+
+        if result.get("query"):
+            st.code(result["query"], language="sql")
+
+    else:
+
+        st.error(
+            result.get("error")
+            or result.get("message")
+            or "SQL execution failed."
+        )
+
+        if result.get("query"):
+            with st.expander("View submitted SQL"):
+                st.code(result["query"], language="sql")
+
+
+def display_query_visualization(result, key_prefix="query_chart"):
+
+    records = result.get("records") or []
+
+    if not records:
+        return
+
+    df = pd.DataFrame(records)
+
+    if len(df.columns) == 0:
+        return
+
+    st.markdown("#### Visualization builder")
+
+    numeric_cols = df.select_dtypes(
+        include=["number"]
+    ).columns.tolist()
+
+    c1, c2, c3 = st.columns(3)
+
+    with c1:
+        chart_type = st.selectbox(
+            "Chart type",
+            ["Bar", "Line", "Pie", "Scatter"],
+            key=f"{key_prefix}_type",
+        )
+
+    with c2:
+        x_col = st.selectbox(
+            "Category / X axis",
+            df.columns.tolist(),
+            key=f"{key_prefix}_x"
+        )
+
+    with c3:
+        y_options = (
+            numeric_cols
+            if numeric_cols
+            else df.columns.tolist()
+        )
+
+        y_col = st.selectbox(
+            "Value / Y axis",
+            y_options,
+            key=f"{key_prefix}_y"
+        )
+
+    if chart_type == "Pie":
+
+        values = pd.to_numeric(
+            df[y_col],
+            errors="coerce"
+        ).fillna(0)
+
+        fig = go.Figure(
+            go.Pie(
+                labels=df[x_col].astype(str),
+                values=values,
+                hole=.4
+            )
+        )
+
+    elif chart_type == "Scatter":
+
+        if x_col not in numeric_cols or y_col not in numeric_cols:
+            st.warning(
+                "For a scatter plot, choose numeric columns for both axes."
+            )
+            return
+
+        fig = go.Figure(
+            go.Scatter(
+                x=df[x_col],
+                y=df[y_col],
+                mode="markers",
+                marker=dict(size=9, color="#22D3EE"),
+            )
+        )
+
+    elif y_col not in numeric_cols:
+
+        st.warning("Choose a numeric column for the Y axis.")
+        return
+
+    elif chart_type == "Line":
+
+        fig = go.Figure(
+            go.Scatter(
+                x=df[x_col].astype(str),
+                y=df[y_col],
+                mode="lines+markers",
+                line=dict(color="#22D3EE", width=3),
+            )
+        )
+
+    else:
+
+        fig = go.Figure(
+            go.Bar(
+                x=df[x_col].astype(str),
+                y=df[y_col],
+                marker_color="#0891B2",
+            )
+        )
+
+    fig.update_layout(
+        title=f"{y_col} by {x_col}",
+        xaxis_title=x_col,
+        yaxis_title=y_col
+    )
+
+    st.plotly_chart(
+        style_figure(fig, 420),
+        use_container_width=True,
+        key=f"{key_prefix}_plot"
+    )
+
+
+# ============================================================
+# 9. AI TOOL OUTPUT HELPERS
 # ============================================================
 
 def parse_tool_output(content):
@@ -1258,13 +1241,11 @@ def parse_tool_output(content):
         return json.loads(content)
 
     except Exception:
-        pass
+        try:
+            return ast.literal_eval(content)
 
-    try:
-        return ast.literal_eval(content)
-
-    except Exception:
-        return None
+        except Exception:
+            return None
 
 
 def find_dict_with_keys(data, required_keys):
@@ -1275,64 +1256,18 @@ def find_dict_with_keys(data, required_keys):
             return data
 
         for value in data.values():
+            found = find_dict_with_keys(value, required_keys)
 
-            result = find_dict_with_keys(
-                value,
-                required_keys
-            )
-
-            if result is not None:
-                return result
+            if found is not None:
+                return found
 
     elif isinstance(data, list):
 
         for item in data:
+            found = find_dict_with_keys(item, required_keys)
 
-            result = find_dict_with_keys(
-                item,
-                required_keys
-            )
-
-            if result is not None:
-                return result
-
-    return None
-
-
-def find_number(data, possible_keys):
-
-    if isinstance(data, dict):
-
-        for key in possible_keys:
-
-            if key in data:
-
-                value = data[key]
-
-                if isinstance(value, (int, float)):
-                    return value
-
-        for value in data.values():
-
-            result = find_number(
-                value,
-                possible_keys
-            )
-
-            if result is not None:
-                return result
-
-    elif isinstance(data, list):
-
-        for item in data:
-
-            result = find_number(
-                item,
-                possible_keys
-            )
-
-            if result is not None:
-                return result
+            if found is not None:
+                return found
 
     return None
 
@@ -1349,25 +1284,20 @@ def create_chart_specs(data):
         ["null_values"]
     )
 
-    if null_data:
+    if null_data and isinstance(null_data.get("null_values"), dict):
 
-        values = null_data.get("null_values")
+        values = {
+            key: value
+            for key, value in null_data["null_values"].items()
+            if isinstance(value, (int, float))
+        }
 
-        if isinstance(values, dict) and values:
-
-            numeric_values = {
-                key: value
-                for key, value in values.items()
-                if isinstance(value, (int, float))
-            }
-
-            if numeric_values:
-
-                charts.append({
-                    "title": "Null Value Distribution",
-                    "labels": list(numeric_values.keys()),
-                    "values": list(numeric_values.values())
-                })
+        if values:
+            charts.append({
+                "title": "Null value distribution",
+                "labels": list(values.keys()),
+                "values": list(values.values()),
+            })
 
     summary = find_dict_with_keys(
         data,
@@ -1382,140 +1312,47 @@ def create_chart_specs(data):
     if summary:
 
         charts.append({
-            "title": "Aggregation Validation Results",
+            "title": "Aggregation validation results",
             "labels": [
                 "Matched",
-                "Count Mismatches",
-                "Missing in Gold",
-                "Extra in Gold"
+                "Count mismatches",
+                "Missing in gold",
+                "Extra in gold"
             ],
             "values": [
                 summary.get("matched", 0),
                 summary.get("count_mismatches", 0),
                 summary.get("missing_in_gold", 0),
-                summary.get("extra_in_gold", 0)
-            ]
+                summary.get("extra_in_gold", 0),
+            ],
         })
-
-    record_comparison = find_dict_with_keys(
-        data,
-        ["snapshot_1", "snapshot_2"]
-    )
-
-    if record_comparison:
-
-        first = record_comparison.get("snapshot_1")
-        second = record_comparison.get("snapshot_2")
-
-        if isinstance(first, dict) and isinstance(second, dict):
-
-            count1 = find_number(
-                first,
-                ["total_rows", "record_count", "row_count"]
-            )
-
-            count2 = find_number(
-                second,
-                ["total_rows", "record_count", "row_count"]
-            )
-
-            if count1 is not None and count2 is not None:
-
-                charts.append({
-                    "title": "Snapshot Record Comparison",
-                    "labels": ["Snapshot 1", "Snapshot 2"],
-                    "values": [count1, count2]
-                })
 
     return charts
 
 
-# ============================================================
-# 9. DISPLAY CHAT CHARTS
-# ============================================================
-
-def display_charts(data):
+def display_charts(data, key_prefix="agent"):
 
     charts = create_chart_specs(data)
 
-    if not charts:
-        return
-
-    st.markdown("### ◈ DATA VISUALIZATION")
-
     for index, chart in enumerate(charts):
-
-        labels = chart["labels"]
-        values = chart["values"]
-
-        if not values or len(labels) != len(values):
-            continue
 
         st.markdown(f"#### {chart['title']}")
 
-        col1, col2 = st.columns(2)
-
-        with col1:
-
-            bar_fig = go.Figure()
-
-            bar_fig.add_trace(
-                go.Bar(
-                    x=labels,
-                    y=values,
-                    marker_color="#0891B2",
-                    text=values,
-                    textposition="auto"
-                )
+        fig = go.Figure(
+            go.Bar(
+                x=chart["labels"],
+                y=chart["values"],
+                marker_color="#0891B2",
+                text=chart["values"],
+                textposition="auto",
             )
+        )
 
-            bar_fig.update_layout(
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(15,23,42,0.85)",
-                font=dict(color="#F1F5F9"),
-                height=350
-            )
-
-            st.plotly_chart(
-                bar_fig,
-                use_container_width=True,
-                key=f"chat_bar_{index}"
-            )
-
-        with col2:
-
-            pie_data = [
-                (label, value)
-                for label, value in zip(labels, values)
-                if isinstance(value, (int, float)) and value > 0
-            ]
-
-            if pie_data:
-
-                pie_fig = go.Figure()
-
-                pie_fig.add_trace(
-                    go.Pie(
-                        labels=[item[0] for item in pie_data],
-                        values=[item[1] for item in pie_data],
-                        hole=0.35,
-                        textinfo="label+percent"
-                    )
-                )
-
-                pie_fig.update_layout(
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    font=dict(color="#F8FAFC"),
-                    height=350
-                )
-
-                st.plotly_chart(
-                    pie_fig,
-                    use_container_width=True,
-                    key=f"chat_pie_{index}"
-                )
-
-        st.divider()
+        st.plotly_chart(
+            style_figure(fig, 320),
+            use_container_width=True,
+            key=f"{key_prefix}_{index}",
+        )
 
 
 # ============================================================
@@ -1524,455 +1361,505 @@ def display_charts(data):
 
 with st.sidebar:
 
-    # Use st.html to render HTML instead of showing its source
-
-    st.html("""
-    <div style="
-        display:flex;
-        align-items:center;
-        gap:12px;
-        padding:8px 0 20px 0;
-    ">
-        <div style="
-            background:linear-gradient(135deg,#083344,#172554);
-            border:1px solid #22d3ee;
-            border-radius:12px;
-            padding:9px;
-            font-size:25px;
-            color:#22d3ee;
-        ">
-            ◈
-        </div>
-
-        <div>
-            <div style="
-                font-size:21px;
-                font-weight:800;
-                color:#F8FAFC;
-            ">
-                NEXUS AI
-            </div>
-
-            <div style="
-                font-size:9px;
-                letter-spacing:2px;
-                color:#22D3EE;
-            ">
-                INTELLIGENCE SYSTEM
+    st.markdown(
+        """
+        <div style="display:flex;align-items:center;gap:11px;padding:8px 0 18px;">
+            <div style="background:linear-gradient(135deg,#083344,#172554);
+                        border:1px solid #22d3ee;border-radius:11px;padding:9px;
+                        font-size:24px;color:#22d3ee;">◈</div>
+            <div>
+                <div style="font-size:21px;font-weight:800;color:#f8fafc;">NEXUS AI</div>
+                <div style="font-size:9px;letter-spacing:2px;color:#22d3ee;">ANALYTICS STUDIO</div>
             </div>
         </div>
-    </div>
-    """)
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.divider()
 
-    st.markdown("### ◈ DATA EXPLORER")
+    st.markdown("### DATA EXPLORER")
 
     if not st.session_state.table_names:
         refresh_tables()
 
-    if st.button(
-        "⟳ Refresh Tables",
-        use_container_width=True
-    ):
-
+    if st.button("↻ Refresh table list", use_container_width=True):
         refresh_tables()
         st.cache_data.clear()
         st.rerun()
 
-    # Sample dataset appears first in the selector
-
-    dataset_options = [
+    options = [
         SAMPLE_DATASET_LABEL
     ] + st.session_state.table_names
 
-    if st.session_state.selected_dataset not in dataset_options:
-
+    if st.session_state.selected_dataset not in options:
         st.session_state.selected_dataset = SAMPLE_DATASET_LABEL
 
     selected_table = st.selectbox(
-        "Available Datasets",
-        options=dataset_options,
-        key="selected_dataset"
+        "Select dataset",
+        options=options,
+        key="selected_dataset",
     )
 
-    # Active dataset display
+    st.markdown("**Active dataset**")
+
+    st.code(
+        selected_table,
+        language=None
+    )
 
     if selected_table == SAMPLE_DATASET_LABEL:
-
-        st.html("""
-        <div style="
-            background:rgba(120,53,15,0.25);
-            border:1px solid rgba(251,191,36,0.5);
-            border-radius:10px;
-            padding:12px;
-            margin-top:10px;
-        ">
-            <div style="
-                font-size:10px;
-                letter-spacing:1px;
-                color:#FBBF24;
-            ">
-                ACTIVE DATASET
-            </div>
-
-            <div style="
-                font-size:13px;
-                color:#F8FAFC;
-                font-weight:600;
-                overflow-wrap:anywhere;
-                margin-top:6px;
-            ">
-                Sample Tickets (Built-in)
-            </div>
-        </div>
-        """)
-
-        st.caption("Local sample dataset · 17 records")
+        st.caption(
+            "Local sample data · dashboard preview only"
+        )
 
     else:
-
-        st.html(f"""
-        <div style="
-            background:rgba(8,47,73,0.75);
-            border:1px solid rgba(34,211,238,0.45);
-            border-radius:10px;
-            padding:12px;
-            margin-top:10px;
-        ">
-            <div style="
-                font-size:10px;
-                letter-spacing:1px;
-                color:#22D3EE;
-            ">
-                ACTIVE DATASET
-            </div>
-
-            <div style="
-                font-size:13px;
-                color:#F8FAFC;
-                font-weight:600;
-                overflow-wrap:anywhere;
-                margin-top:6px;
-            ">
-                {html.escape(str(selected_table))}
-            </div>
-        </div>
-        """)
-
         st.caption(
-            f"{len(st.session_state.table_names)} Databricks tables available"
+            f"{len(st.session_state.table_names)} Databricks tables discovered"
         )
 
     st.divider()
 
-    st.markdown("### ◈ DASHBOARD SETTINGS")
-
-    if selected_table == SAMPLE_DATASET_LABEL:
-
-        st.caption("Sample data is stored locally.")
-
-    else:
-
-        st.caption("Dashboard refresh interval: 30 seconds")
+    st.markdown("### WORKSPACE CONTROLS")
 
     if st.button(
-        "⟳ Refresh Dashboard Now",
+        "↻ Refresh dashboard data",
         use_container_width=True
     ):
-
-        st.cache_data.clear()
+        load_dashboard_data.clear()
         st.rerun()
 
-    st.divider()
-
-    st.markdown("### ◈ AVAILABLE OPERATIONS")
-
-    operations = [
-        "Table Comparison",
-        "Snapshot History",
-        "Snapshot Comparison",
-        "Null Value Analysis",
-        "Duplicate Detection",
-        "Schema Validation",
-        "Data Type Validation",
-        "Aggregation Validation",
-        "Data Exploration"
-    ]
-
-    for operation in operations:
-
-        st.markdown(
-            f"<div style='padding:5px 0;color:#CBD5E1;font-size:13px;'>"
-            f"<span style='color:#22D3EE;'>●</span> "
-            f"{html.escape(operation)}</div>",
-            unsafe_allow_html=True
-        )
-
-    st.divider()
-
-    st.markdown("### ◈ SYSTEM STATUS")
-
-    st.success("AI Assistant Interface Active")
-
     if st.button(
-        "⌫ Clear Conversation",
+        "⌫ Clear AI conversation",
         use_container_width=True
     ):
-
         st.session_state.chat_history = []
         st.session_state.langchain_messages = []
-
         st.rerun()
+
+    st.divider()
+
+    st.markdown("### SYSTEM STATUS")
+
+    st.success("NEXUS interface active")
+
+    st.caption(
+        "SQL workspace runs directly through the SQL executor."
+    )
+
+    st.caption(
+        "Natural-language requests use the LangGraph assistant."
+    )
 
 
 # ============================================================
 # 11. MAIN HEADER
 # ============================================================
 
-st.html("""
-<div class="nexus-header">
-
-    <div class="nexus-brand">
-
-        <div class="nexus-logo">
-            ◈
+st.markdown(
+    """
+    <div class="nexus-header">
+        <div class="nexus-brand">
+            <div class="nexus-logo">◈</div>
+            <div>
+                <div class="nexus-name">NEXUS AI</div>
+                <div class="nexus-subtitle">INTELLIGENT ANALYTICS STUDIO</div>
+                <div class="nexus-description">
+                    DATA EXPLORATION · SQL ANALYSIS · VISUAL INTELLIGENCE
+                </div>
+            </div>
         </div>
 
-        <div>
-
-            <div class="nexus-name">
-                NEXUS AI
+        <div class="nexus-status">
+            <div class="nexus-status-title">● WORKSPACE ACTIVE</div>
+            <div class="nexus-status-subtitle">
+                DATABRICKS CONNECTED VIA APP CONFIGURATION
             </div>
-
-            <div class="nexus-subtitle">
-                DATA QUALITY CONTROL CENTER
-            </div>
-
-            <div class="nexus-description">
-                INTELLIGENT DATA MONITORING · ANALYSIS · VALIDATION
-            </div>
-
         </div>
-
     </div>
-
-    <div class="nexus-status">
-
-        <div class="nexus-status-title">
-            ● SYSTEM ACTIVE
-        </div>
-
-        <div class="nexus-status-subtitle">
-            DATABRICKS PLATFORM
-        </div>
-
-    </div>
-
-</div>
-""")
-
-
-# ============================================================
-# 12. DASHBOARD
-# ============================================================
-
-render_dashboard(selected_table)
-
-
-# ============================================================
-# 13. CHATBOT
-# ============================================================
-
-st.divider()
-
-st.markdown("## ◈ NEXUS AI CHATBOT")
-
-st.caption(
-    "Ask questions, analyze data, compare tables, "
-    "and check data quality."
-)
-
-if selected_table == SAMPLE_DATASET_LABEL:
-
-    st.info(
-        "The built-in sample dataset is currently available "
-        "in the dashboard. Chatbot tools use Databricks tables. "
-        "Select a Databricks table in the sidebar to use the chatbot."
-    )
-
-# DISPLAY PREVIOUS CONVERSATION
-
-for message in st.session_state.chat_history:
-
-    with st.chat_message(message["role"]):
-
-        st.markdown(message["content"])
-
-        if message.get("chart_data") is not None:
-
-            display_charts(message["chart_data"])
-
-
-# CHAT INPUT
-
-user_input = st.chat_input(
-    "Ask NEXUS AI about your Databricks data...",
-    disabled=(selected_table == SAMPLE_DATASET_LABEL)
+    """,
+    unsafe_allow_html=True,
 )
 
 
 # ============================================================
-# 14. LANGGRAPH EXECUTION
+# 12. MAIN WORKSPACE TABS
 # ============================================================
 
-if user_input:
+overview_tab, sql_tab, ai_tab = st.tabs([
+    "📊  ANALYTICS DASHBOARD",
+    "⌨️  SQL ANALYTICS STUDIO",
+    "✦  NEXUS AI ASSISTANT",
+])
 
-    st.session_state.chat_history.append({
-        "role": "user",
-        "content": user_input
-    })
 
-    with st.chat_message("user"):
-        st.markdown(user_input)
+# ------------------------------------------------------------
+# ANALYTICS DASHBOARD
+# ------------------------------------------------------------
 
-    previous_messages = list(
-        st.session_state.langchain_messages
+with overview_tab:
+
+    display_dashboard(selected_table)
+
+
+# ------------------------------------------------------------
+# SQL ANALYTICS STUDIO
+# ------------------------------------------------------------
+
+with sql_tab:
+
+    st.markdown(
+        '<div class="section-kicker">WORKSPACE / QUERY EDITOR</div>',
+        unsafe_allow_html=True
     )
 
-    try:
+    st.markdown(
+        '<div class="section-title">SQL Analytics Studio</div>',
+        unsafe_allow_html=True
+    )
 
-        # Remove old active dataset context
+    st.markdown(
+        '<div class="section-caption">Write SQL, execute it directly on Databricks, inspect the result set and build charts.</div>',
+        unsafe_allow_html=True,
+    )
 
-        conversation_messages = [
-            message
-            for message in previous_messages
-            if not (
-                isinstance(message, SystemMessage)
-                and str(message.content).startswith(
-                    "ACTIVE_DATASET_CONTEXT:"
-                )
-            )
-        ]
+    if selected_table == SAMPLE_DATASET_LABEL:
 
-        # Add currently selected Databricks table
-
-        if selected_table and selected_table != SAMPLE_DATASET_LABEL:
-
-            dataset_context = SystemMessage(
-                content=f"ACTIVE_DATASET_CONTEXT: {selected_table}"
-            )
-
-            conversation_messages.append(dataset_context)
-
-        # Add user message
-
-        conversation_messages.append(
-            HumanMessage(content=user_input)
+        st.info(
+            "Choose a Databricks table from the sidebar to run SQL queries."
         )
 
-        with st.chat_message("assistant"):
+    else:
 
-            with st.spinner(
-                "NEXUS AI is analyzing your request..."
-            ):
+        st.markdown(
+            f"**Current dataset:** `{selected_table}`"
+        )
 
-                response = graph.invoke({
-                    "messages": conversation_messages
-                })
+        default_query = (
+            f"SELECT *\nFROM {get_dataset_table(selected_table)}\nLIMIT 100;"
+            if not st.session_state.sql_editor_text
+            else st.session_state.sql_editor_text
+        )
 
-            messages = response.get("messages", [])
+        with st.form(
+            "nexus_sql_editor_form",
+            clear_on_submit=False
+        ):
 
-            # Get final AI response
+            sql_query = st.text_area(
+                "SQL editor",
+                value=default_query,
+                height=260,
+                key="sql_editor_input",
+                help="Use read-only SQL statements supported by your SQL executor.",
+                placeholder="SELECT * FROM workspace.default.your_table LIMIT 100;",
+            )
 
-            assistant_response = ""
+            row_col, run_col, clear_col = st.columns([2, 2, 1])
 
-            for message in reversed(messages):
+            with row_col:
 
-                if isinstance(message, AIMessage):
+                sql_limit = st.selectbox(
+                    "Maximum returned rows",
+                    [100, 500, 1000, 5000],
+                    index=1,
+                )
 
-                    if message.content:
+            with run_col:
+
+                st.markdown(
+                    "<div style='height:27px'></div>",
+                    unsafe_allow_html=True
+                )
+
+                run_sql = st.form_submit_button(
+                    "▶ Run query",
+                    use_container_width=True,
+                    type="primary"
+                )
+
+            with clear_col:
+
+                st.markdown(
+                    "<div style='height:27px'></div>",
+                    unsafe_allow_html=True
+                )
+
+                clear_sql = st.form_submit_button(
+                    "Clear",
+                    use_container_width=True
+                )
+
+        if clear_sql:
+
+            st.session_state.sql_editor_text = ""
+            st.session_state.manual_sql_result = None
+            st.rerun()
+
+        if run_sql:
+
+            st.session_state.sql_editor_text = sql_query
+
+            if not sql_query.strip():
+
+                st.warning("Enter a SQL query first.")
+
+            else:
+
+                try:
+
+                    with st.spinner(
+                        "Executing query on Databricks..."
+                    ):
+
+                        st.session_state.manual_sql_result = execute_sql_query(
+                            sql_query.strip(),
+                            confirmed=False,
+                            limit=sql_limit,
+                        )
+
+                except Exception as error:
+
+                    st.session_state.manual_sql_result = {
+                        "status": "ERROR",
+                        "error": str(error),
+                        "query": sql_query.strip(),
+                    }
+
+        if st.session_state.manual_sql_result is not None:
+
+            st.divider()
+
+            st.markdown("### Query results")
+
+            display_sql_results(
+                st.session_state.manual_sql_result,
+                key_prefix="manual_sql",
+            )
+
+
+# ------------------------------------------------------------
+# NEXUS AI ASSISTANT
+# ------------------------------------------------------------
+
+with ai_tab:
+
+    st.markdown(
+        '<div class="section-kicker">WORKSPACE / AI COPILOT</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="section-title">Ask NEXUS AI</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="section-caption">Ask questions about data quality, table comparisons, snapshots, records and SQL analysis.</div>',
+        unsafe_allow_html=True,
+    )
+
+    if selected_table == SAMPLE_DATASET_LABEL:
+
+        st.info(
+            "Select a Databricks table in the sidebar to activate the AI assistant."
+        )
+
+    else:
+
+        left_chat, right_context = st.columns(
+            [2.2, 1],
+            gap="large"
+        )
+
+        with right_context:
+
+            with st.container(border=True):
+
+                st.markdown("#### Active context")
+
+                st.markdown("**Selected table**")
+
+                st.code(
+                    selected_table,
+                    language=None
+                )
+
+                st.markdown("**Capabilities**")
+
+                st.caption("• Data quality checks")
+                st.caption("• Snapshot history and comparison")
+                st.caption("• Table-to-table comparison")
+                st.caption("• Filtering and aggregation")
+                st.caption("• SQL query analysis")
+                st.caption("• Record inspection")
+
+        with left_chat:
+
+            with st.container(height=570, border=True):
+
+                if not st.session_state.chat_history:
+
+                    st.markdown("### Welcome to NEXUS AI")
+
+                    st.caption(
+                        "Start by asking a question about the selected Databricks table."
+                    )
+
+                for index, message in enumerate(
+                    st.session_state.chat_history
+                ):
+
+                    with st.chat_message(message["role"]):
+
+                        st.markdown(message["content"])
+
+                        if message.get("chart_data") is not None:
+
+                            display_charts(
+                                message["chart_data"],
+                                key_prefix=f"history_chart_{index}",
+                            )
+
+                        for sql_index, sql_result in enumerate(
+                            message.get("sql_results", [])
+                        ):
+
+                            display_sql_results(
+                                sql_result,
+                                key_prefix=f"history_sql_{index}_{sql_index}",
+                            )
+
+            user_input = st.chat_input(
+                "Ask NEXUS AI about your data...",
+                key="nexus_chat_input",
+            )
+
+        if user_input:
+
+            st.session_state.chat_history.append({
+                "role": "user",
+                "content": user_input,
+            })
+
+            previous_messages = list(
+                st.session_state.langchain_messages
+            )
+
+            try:
+
+                conversation_messages = [
+                    msg for msg in previous_messages
+                    if not (
+                        isinstance(msg, SystemMessage)
+                        and str(msg.content).startswith(
+                            "ACTIVE_DATASET_CONTEXT:"
+                        )
+                    )
+                ]
+
+                conversation_messages.append(
+                    SystemMessage(
+                        content=f"ACTIVE_DATASET_CONTEXT: {selected_table}"
+                    )
+                )
+
+                conversation_messages.append(
+                    HumanMessage(content=user_input)
+                )
+
+                with st.spinner(
+                    "NEXUS AI is analyzing your request..."
+                ):
+
+                    response = graph.invoke({
+                        "messages": conversation_messages
+                    })
+
+                messages = response.get("messages", [])
+
+                assistant_response = ""
+
+                for message in reversed(messages):
+
+                    if (
+                        isinstance(message, AIMessage)
+                        and message.content
+                    ):
                         assistant_response = message.content
                         break
 
-            if not assistant_response:
+                if not assistant_response:
 
-                assistant_response = (
-                    "The agent completed the request "
-                    "but did not return a text response."
-                )
-
-            st.markdown(assistant_response)
-
-            # Find tool output for charts
-
-            chart_data = None
-
-            for message in reversed(messages):
-
-                if getattr(message, "type", "") == "tool":
-
-                    parsed_data = parse_tool_output(
-                        message.content
+                    assistant_response = (
+                        "The agent completed the request but did not "
+                        "return a text response."
                     )
 
-                    if parsed_data is not None:
+                sql_results = []
+                chart_data = None
 
-                        generated_charts = create_chart_specs(
-                            parsed_data
-                        )
+                for tool_message in messages:
 
-                        if generated_charts:
+                    if getattr(tool_message, "type", "") != "tool":
+                        continue
 
-                            chart_data = parsed_data
-                            break
+                    parsed = parse_tool_output(
+                        tool_message.content
+                    )
 
-            if chart_data is not None:
+                    if (
+                        getattr(tool_message, "name", "")
+                        == "execute_sql_tool"
+                        and isinstance(parsed, dict)
+                    ):
+                        sql_results.append(parsed)
 
-                display_charts(chart_data)
+                    if (
+                        chart_data is None
+                        and parsed is not None
+                        and create_chart_specs(parsed)
+                    ):
+                        chart_data = parsed
 
-        # Save conversation
+                st.session_state.langchain_messages = messages
 
-        st.session_state.langchain_messages = messages
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": assistant_response,
+                    "chart_data": chart_data,
+                    "sql_results": sql_results,
+                })
 
-        st.session_state.chat_history.append({
-            "role": "assistant",
-            "content": assistant_response,
-            "chart_data": chart_data
-        })
+                st.rerun()
 
-    except Exception as error:
+            except Exception as error:
 
-        st.session_state.langchain_messages = previous_messages
+                st.session_state.langchain_messages = previous_messages
 
-        error_message = (
-            "An error occurred while processing your request:\n\n"
-            f"`{str(error)}`"
-        )
+                error_message = (
+                    "An error occurred while processing your request:\n\n"
+                    f"`{error}`"
+                )
 
-        with st.chat_message("assistant"):
-            st.error(error_message)
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": error_message,
+                })
 
-        st.session_state.chat_history.append({
-            "role": "assistant",
-            "content": error_message
-        })
+                st.rerun()
 
 
 # ============================================================
-# 15. FOOTER
+# 13. FOOTER
 # ============================================================
 
-st.markdown("""
-<div style="
-    text-align:center;
-    padding:25px 0 10px 0;
-    color:#94A3B8;
-    font-size:10px;
-    letter-spacing:2px;
-">
-    ◈ NEXUS AI · DATA QUALITY CONTROL CENTER
-    <br>
-    POWERED BY DATABRICKS
-</div>
-""", unsafe_allow_html=True)
+st.markdown(
+    """
+    <div style="text-align:center;padding:25px 0 8px;color:#64748b;
+                font-size:10px;letter-spacing:2px;">
+        ◈ NEXUS AI · ANALYTICS STUDIO · POWERED BY DATABRICKS
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
