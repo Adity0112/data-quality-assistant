@@ -1091,30 +1091,399 @@ from agent.graph import graph
 
 
 
-import pandas as pd
+# import pandas as pd
 
-from pipeline.datatypecheck import validate_column_values
-
-
-# Integer test
-sales = pd.Series([1000, 2000, "ABC", 3000])
-
-print("\n========== INTEGER TEST ==========")
-
-print(
-    validate_column_values(sales, "INT")
-)
+# from pipeline.datatypecheck import validate_column_values
 
 
-# Date test
-dates = pd.Series([
-    "2026-12-01",
-    "01/12/2026",
-    "INVALID_DATE"
-])
+# # Integer test
+# sales = pd.Series([1000, 2000, "ABC", 3000])
 
-print("\n========== DATE TEST ==========")
+# print("\n========== INTEGER TEST ==========")
 
-print(
-    validate_column_values(dates, "DATE")
-)
+# print(
+#     validate_column_values(sales, "INT")
+# )
+
+
+# # Date test
+# dates = pd.Series([
+#     "2026-12-01",
+#     "01/12/2026",
+#     "INVALID_DATE"
+# ])
+
+# print("\n========== DATE TEST ==========")
+
+# print(
+#     validate_column_values(dates, "DATE")
+# )
+
+
+# from pipeline.impact_analyzer import analyze_snapshot_impact
+
+# result = analyze_snapshot_impact(
+#     previous_snapshot_id="YOUR_PREVIOUS_SNAPSHOT_UUID",
+#     current_snapshot_id="YOUR_CURRENT_SNAPSHOT_UUID",
+#     report_dependencies=None
+# )
+
+# print("\n========== SNAPSHOT IMPACT ANALYSIS ==========")
+
+# print(result) 
+
+
+# from pipeline.snapshot_manager import get_bronze_history
+
+# history = get_bronze_history()
+
+# print("\n========== AVAILABLE SNAPSHOTS ==========")
+# print(history)
+
+# from pipeline.impact_analyzer import analyze_snapshot_impact
+
+# previous_snapshot_id = "32eaef59-e829-4c6f-9333-377f99772ed5"
+
+# current_snapshot_id = "d22d203e-2719-457c-9702-1a540fcf159d"
+
+# result = analyze_snapshot_impact(
+#     previous_snapshot_id=previous_snapshot_id,
+#     current_snapshot_id=current_snapshot_id
+# )
+
+# print("\n========== SNAPSHOT IMPACT ANALYSIS ==========")
+# print(result)
+
+
+# from pipeline.dataset_registry import (
+#     register_dataset,
+#     get_all_datasets,
+#     get_dataset_by_source,
+#     get_dataset
+# )
+
+
+# # Register a file dataset
+# result = register_dataset(
+#     dataset_name="Sales Dataset",
+#     source_type="FILE_UPLOAD",
+#     source_name="sales.csv",
+#     description="Daily sales data"
+# )
+
+# print("\nREGISTRATION RESULT:")
+# print(result)
+
+
+# # Register a Databricks table
+# result = register_dataset(
+#     dataset_name="Customer Dataset",
+#     source_type="DATABRICKS_TABLE",
+#     source_name="workspace.default.customers",
+#     description="Customer information"
+# )
+
+# print("\nDATABRICKS REGISTRATION:")
+# print(result)
+
+
+# # Display all registered datasets
+# print("\nALL DATASETS:")
+# print(get_all_datasets())
+
+
+# # Find dataset by source
+# print("\nSEARCH BY SOURCE:")
+# print(
+#     get_dataset_by_source(
+#         "FILE_UPLOAD",
+#         "sales.csv"
+#     )
+# )
+
+
+# # Find dataset by ID
+# if result["status"] == "SUCCESS":
+#     dataset_id = result["dataset"]["dataset_id"]
+
+#     print("\nSEARCH BY ID:")
+#     print(get_dataset(dataset_id))
+
+
+
+# import pandas as pd
+
+# from pipeline.version_comparator import compare_versions
+
+
+# # Previous dataset version
+# previous_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3],
+#     "customer_name": ["Amit", "Rahul", "Neha"],
+#     "sales": [1000, 2000, 3000]
+# })
+
+
+# # Current dataset version
+# current_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3, 4],
+#     "customer_name": ["Amit", "Rahul", "Neha", "Priya"],
+#     "sales": [1200, 2000, 3000],
+#     "region": ["North", "South", "East", "West"]
+# })
+
+
+# result = compare_versions(
+#     previous_df,
+#     current_df,
+#     dataset_name="Sales Dataset"
+# )
+
+
+# print("\n========== VERSION COMPARISON ==========")
+
+# print("Status:", result["status"])
+
+# print("\nColumn Comparison:")
+# print(result["column_comparison"])
+
+# print("\nData Type Comparison:")
+# print(result["datatype_comparison"])
+
+# print("\nRow Comparison:")
+# print(result["row_comparison"])
+
+# print("\nNull Comparison:")
+# print(result["null_comparison"])
+
+# print("\nDuplicate Comparison:")
+# print(result["duplicate_comparison"])
+
+
+# import pandas as pd
+
+# from pipeline.version_comparator import compare_versions
+
+
+# # Previous dataset version
+# previous_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3],
+#     "customer_name": ["Amit", "Rahul", "Neha"],
+#     "sales": [1000, 2000, 3000]
+# })
+
+
+# # Current dataset version
+# current_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3, 4],
+#     "customer_name": ["Amit", "Rahul", "Neha", "Priya"],
+#     "sales": [1200, 2000, 3000, 4000],
+#     "region": ["North", "South", "East", "West"]
+# })
+
+
+# result = compare_versions(
+#     previous_df,
+#     current_df,
+#     dataset_name="Sales Dataset"
+# )
+
+
+# print("\n========== VERSION COMPARISON ==========")
+
+# print("Status:", result["status"])
+# print("\nColumn Comparison:", result["column_comparison"])
+# print("\nData Type Comparison:", result["datatype_comparison"])
+# print("\nRow Comparison:", result["row_comparison"])
+# print("\nNull Comparison:", result["null_comparison"])
+# print("\nDuplicate Comparison:", result["duplicate_comparison"])
+
+
+# import pandas as pd
+
+# from pipeline.version_comparator import compare_versions
+
+
+# # ============================================================
+# # 1. PREVIOUS DATASET VERSION
+# # ============================================================
+
+# previous_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3],
+#     "customer_name": ["Amit", "Rahul", "Neha"],
+#     "sales": [1000, 2000, 3000]
+# })
+
+
+# # ============================================================
+# # 2. CURRENT DATASET VERSION
+# # ============================================================
+
+# current_df = pd.DataFrame({
+#     "customer_id": [1, 2, 3, 4],
+#     "customer_name": ["Amit", "Rahul", "Neha", "Priya"],
+#     "sales": [1200, 2000, 3000, 4000],
+#     "region": ["North", "South", "East", "West"]
+# })
+
+
+# # ============================================================
+# # 3. RUN VERSION COMPARISON
+# # ============================================================
+
+# result = compare_versions(
+#     previous_df=previous_df,
+#     current_df=current_df,
+#     dataset_name="Sales Dataset",
+#     key_columns=["customer_id"]
+# )
+
+
+# # ============================================================
+# # 4. DISPLAY RESULTS
+# # ============================================================
+
+# print("\n========== VERSION COMPARISON ==========")
+
+# print("\nDataset:", result["dataset_name"])
+
+# print("\nOverall Status:")
+# print(result["status"])
+
+
+# print("\n========== COLUMN COMPARISON ==========")
+# print(result["column_comparison"])
+
+
+# print("\n========== DATA TYPE COMPARISON ==========")
+# print(result["datatype_comparison"])
+
+
+# print("\n========== ROW COMPARISON ==========")
+# print(result["row_comparison"])
+
+
+# print("\n========== NULL COMPARISON ==========")
+# print(result["null_comparison"])
+
+
+# print("\n========== DUPLICATE COMPARISON ==========")
+# print(result["duplicate_comparison"])
+
+
+# print("\n========== CHANGED VALUE COMPARISON ==========")
+# print(result["value_comparison"])
+
+
+# # ============================================================
+# # 5. BASIC TEST ASSERTIONS
+# # ============================================================
+
+# assert result["status"] == "CHANGES_FOUND"
+
+# assert "region" in result["column_comparison"]["added_columns"]
+
+# assert result["row_comparison"]["difference"] == 1
+
+# assert result["value_comparison"]["modified_records"] == 1
+
+# assert result["value_comparison"]["changes"][0]["key"] == 1
+
+# assert (
+#     result["value_comparison"]["changes"][0]
+#     ["changed_fields"]["sales"]["previous_value"]
+#     == "1000"
+# )
+
+# assert (
+#     result["value_comparison"]["changes"][0]
+#     ["changed_fields"]["sales"]["current_value"]
+#     == "1200"
+# )
+
+# print("\n========== ALL TESTS PASSED ==========")
+
+
+# import pandas as pd
+
+# from agent.dataset_agent import dataset_agent
+
+
+# # Sample incoming sales dataset
+# df = pd.DataFrame({
+#     "customer_id": [1, 2, 3, 4],
+#     "customer_name": [
+#         "Amit",
+#         "Rahul",
+#         "Neha",
+#         "Priya"
+#     ],
+#     "sales": [1000, 2000, 3000, 4000]
+# })
+
+
+# # Initial workflow state
+# state = {
+#     "source_type": "FILE_UPLOAD",
+#     "source_name": "sales_test.csv",
+#     "incoming_data": df,
+#     "errors": []
+# }
+
+
+# # Execute Dataset Agent
+# result = dataset_agent(state)
+
+
+# print("\n========== DATASET AGENT TEST ==========")
+
+# print(
+#     "Identification Status:",
+#     result.get("dataset_identification_status")
+# )
+
+# print(
+#     "Dataset ID:",
+#     result.get("dataset_id")
+# )
+
+# print(
+#     "Dataset Name:",
+#     result.get("dataset_name")
+# )
+
+# print(
+#     "Profile Rows:",
+#     result.get("profile_result", {}).get("total_rows")
+# )
+
+# print(
+#     "Approval Required:",
+#     result.get("approval_required")
+# )
+
+# print(
+#     "Workflow Status:",
+#     result.get("workflow_status")
+# )
+
+# print("\nErrors:", result.get("errors"))
+
+# print("\n========================================")
+
+
+
+from pipeline.issue_manager import create_issue_table
+
+
+if __name__ == "__main__":
+
+    print("Creating Data Quality Issue Table...")
+
+    result = create_issue_table()
+
+    print("\n========== ISSUE TABLE RESULT ==========")
+
+    print("Status:", result["status"])
+    print("Table:", result["table_name"])
+    print("Message:", result["message"])

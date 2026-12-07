@@ -65,3 +65,12 @@ snapshot_schema_table = os.getenv(
 APP_TITLE = "Data Quality & Impact Analysis Assistant"
 
 DEBUG = True
+
+# ------------------------------------------------
+# 7. Issue Management Configuration
+# ------------------------------------------------
+
+issue_table = os.getenv(
+    "ISSUE_TABLE",
+    "data_quality_issues"
+)
