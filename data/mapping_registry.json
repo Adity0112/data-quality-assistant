@@ -1,0 +1,47 @@
+[
+    {
+        "dataset_id": "sales_dataset",
+        "incoming_column": "region",
+        "previous_column": "region_name",
+        "confidence": 0.895,
+        "decision": "APPROVED",
+        "analyst": "data_analyst",
+        "approved_at": "2026-12-06T22:58:10.267380"
+    },
+    {
+        "dataset_id": "sales_dataset",
+        "incoming_column": "sales",
+        "previous_column": "sales_amount",
+        "confidence": 0.875,
+        "decision": "APPROVED",
+        "analyst": "data_analyst",
+        "approved_at": "2026-12-06T22:58:10.283305"
+    },
+    {
+        "dataset_id": "sales_dataset",
+        "incoming_column": "sales",
+        "previous_column": "quantity",
+        "decision": "REJECTED",
+        "analyst": "data_analyst",
+        "reason": "Sales and quantity represent different business fields",
+        "rejected_at": "2026-12-06T22:58:10.291495"
+    },
+    {
+        "dataset_id": "sales_dataset",
+        "incoming_column": "sales",
+        "previous_column": "quantity",
+        "decision": "REJECTED",
+        "analyst": "data_analyst",
+        "reason": "Sales and quantity represent different business fields",
+        "rejected_at": "2026-12-06T22:59:35.616551"
+    },
+    {
+        "dataset_id": "sales_dataset",
+        "incoming_column": "sales",
+        "previous_column": "quantity",
+        "decision": "REJECTED",
+        "analyst": "data_analyst",
+        "reason": "Sales and quantity represent different business fields",
+        "rejected_at": "2026-12-06T23:03:20.011497"
+    }
+]
