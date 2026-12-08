@@ -11,12 +11,12 @@ def impact_agent(state: WorkflowState) -> dict:
     """
     Analyze the impact of changes between two snapshots.
 
-    Responsibilities:
-    1. Retrieve previous and current snapshots.
-    2. Compare records using the approved business key.
-    3. Identify changed columns.
-    4. Identify affected downstream reports.
-    5. Store impact results in workflow state.
+    Initial baseline:
+        No previous approved snapshot exists.
+        Skip impact analysis and continue to REPORT_AGENT.
+
+    Subsequent snapshots:
+        Compare previous approved snapshot with current snapshot.
     """
 
     try:
@@ -46,32 +46,118 @@ def impact_agent(state: WorkflowState) -> dict:
             "approved_business_key"
         )
 
-        # ----------------------------------------------------
-        # 2. VALIDATE SNAPSHOT IDS
-        # ----------------------------------------------------
+        dataset_id = state.get("dataset_id")
 
-        if not previous_snapshot_id:
-            raise ValueError(
-                "Previous approved snapshot ID is missing."
-            )
+        # ----------------------------------------------------
+        # 2. VALIDATE CURRENT SNAPSHOT
+        # ----------------------------------------------------
 
         if not current_snapshot_id:
             raise ValueError(
                 "Current snapshot ID is missing."
             )
 
-        if previous_snapshot_id == current_snapshot_id:
-            raise ValueError(
-                "Previous and current snapshot IDs cannot be the same."
-            )
-
-        if not state.get("dataset_id"):
+        if not dataset_id:
             raise ValueError(
                 "Dataset ID is missing."
             )
 
         # ----------------------------------------------------
-        # 3. RUN IMPACT ANALYSIS
+        # 3. HANDLE INITIAL BASELINE
+        # ----------------------------------------------------
+
+        if not previous_snapshot_id:
+
+            print(
+                "\n[IMPACT AGENT] Initial baseline detected."
+            )
+
+            print(
+                "[IMPACT AGENT] No previous approved snapshot exists."
+            )
+
+            print(
+                "[IMPACT AGENT] Skipping impact analysis."
+            )
+
+            result = {
+                "status": "SKIPPED_INITIAL_BASELINE",
+
+                "dataset_id": dataset_id,
+                "dataset_name": dataset_name,
+
+                "previous_snapshot_id": None,
+                "current_snapshot_id": current_snapshot_id,
+
+                "record_comparison": {
+                    "status": "SKIPPED",
+                    "message": (
+                        "No previous approved snapshot exists "
+                        "for record-level comparison."
+                    )
+                },
+
+                "affected_reports": {
+                    "status": "NOT_ANALYZED",
+                    "affected_reports": [],
+                    "message": (
+                        "Impact analysis requires a previous "
+                        "approved snapshot."
+                    )
+                },
+
+                "changed_columns": []
+            }
+
+            findings = list(
+                state.get("findings", [])
+            )
+
+            findings.append({
+                "check_name": "INITIAL_BASELINE",
+                "status": "INFO",
+                "message": (
+                    "This is the first snapshot of the dataset. "
+                    "Impact analysis was skipped because no "
+                    "previous approved snapshot exists."
+                ),
+                "details": {
+                    "dataset_id": dataset_id,
+                    "dataset_name": dataset_name,
+                    "current_snapshot_id": current_snapshot_id
+                }
+            })
+
+            return {
+                "impact_results": result,
+
+                "affected_reports": [],
+
+                "impact_status": "SKIPPED_INITIAL_BASELINE",
+
+                "findings": findings,
+
+                "approval_required": False,
+                "approval_type": None,
+                "approval_status": "NOT_REQUIRED",
+
+                "current_agent": "IMPACT_AGENT",
+                "next_agent": "REPORT_AGENT",
+
+                "workflow_status": "IN_PROGRESS"
+            }
+
+        # ----------------------------------------------------
+        # 4. VALIDATE SNAPSHOT RELATIONSHIP
+        # ----------------------------------------------------
+
+        if previous_snapshot_id == current_snapshot_id:
+            raise ValueError(
+                "Previous and current snapshot IDs cannot be the same."
+            )
+
+        # ----------------------------------------------------
+        # 5. RUN IMPACT ANALYSIS
         # ----------------------------------------------------
 
         result = analyze_snapshot_impact(
@@ -82,7 +168,7 @@ def impact_agent(state: WorkflowState) -> dict:
         )
 
         # ----------------------------------------------------
-        # 4. GET ANALYSIS RESULTS
+        # 6. GET ANALYSIS RESULTS
         # ----------------------------------------------------
 
         record_comparison = result.get(
@@ -101,14 +187,16 @@ def impact_agent(state: WorkflowState) -> dict:
         )
 
         # ----------------------------------------------------
-        # 5. CHECK WHETHER BUSINESS KEY APPROVAL IS REQUIRED
+        # 7. CHECK BUSINESS KEY APPROVAL
         # ----------------------------------------------------
 
         if record_comparison.get("status") == "REVIEW_REQUIRED":
 
             return {
                 "impact_results": result,
+
                 "affected_reports": affected_reports,
+
                 "impact_status": "REVIEW_REQUIRED",
 
                 "approval_required": True,
@@ -121,12 +209,13 @@ def impact_agent(state: WorkflowState) -> dict:
                 ),
 
                 "workflow_status": "WAITING_FOR_APPROVAL",
+
                 "current_agent": "IMPACT_AGENT",
                 "next_agent": "HUMAN_REVIEW"
             }
 
         # ----------------------------------------------------
-        # 6. CHECK REPORT DEPENDENCIES
+        # 8. CHECK REPORT DEPENDENCIES
         # ----------------------------------------------------
 
         if report_result.get("status") == "UNKNOWN":
@@ -144,7 +233,7 @@ def impact_agent(state: WorkflowState) -> dict:
             impact_status = "SUCCESS"
 
         # ----------------------------------------------------
-        # 7. BUILD FINDINGS
+        # 9. BUILD FINDINGS
         # ----------------------------------------------------
 
         findings = list(
@@ -181,12 +270,14 @@ def impact_agent(state: WorkflowState) -> dict:
             })
 
         # ----------------------------------------------------
-        # 8. RETURN UPDATED WORKFLOW STATE
+        # 10. RETURN UPDATED WORKFLOW STATE
         # ----------------------------------------------------
 
         return {
             "impact_results": result,
+
             "affected_reports": affected_reports,
+
             "impact_status": impact_status,
 
             "findings": findings,

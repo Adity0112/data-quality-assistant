@@ -40,7 +40,123 @@ def create_finding(
 
 
 # ==================================================
-# 2. NULL VALUE CHECK
+# 2. HELPER: NORMALIZE APPROVED SCHEMA
+# ==================================================
+
+def normalize_approved_schema(approved_schema):
+    """
+    Convert approved schema into the list format
+    required by validate_dataset_values().
+
+    Supported formats:
+
+    1. Dictionary:
+       {"queue": "string", "priority": "string"}
+
+    2. List of dictionaries:
+       [{"column_name": "queue", "data_type": "string"}]
+
+    3. Dictionary containing a columns list.
+    """
+
+    if approved_schema is None:
+        return []
+
+    # Already a list
+    if isinstance(approved_schema, list):
+
+        normalized_schema = []
+
+        for item in approved_schema:
+
+            if isinstance(item, str):
+
+                normalized_schema.append({
+                    "column_name": item,
+                    "data_type": "unknown"
+                })
+
+            elif isinstance(item, dict):
+
+                name = item.get(
+                    "original_name",
+                    item.get(
+                        "column_name",
+                        item.get("name")
+                    )
+                )
+
+                if name is None:
+                    raise ValueError(
+                        "Approved schema column name is missing"
+                    )
+
+                data_type = item.get(
+                    "data_type",
+                    item.get("dtype", "unknown")
+                )
+
+                normalized_schema.append({
+                    "column_name": str(name),
+                    "data_type": str(data_type)
+                })
+
+            else:
+                raise TypeError(
+                    "Approved schema list must contain "
+                    "strings or dictionaries"
+                )
+
+        return normalized_schema
+
+    # Dictionary format
+    if isinstance(approved_schema, dict):
+
+        # Nested columns format
+        if isinstance(approved_schema.get("columns"), list):
+            return normalize_approved_schema(
+                approved_schema["columns"]
+            )
+
+        normalized_schema = []
+
+        for column_name, column_info in approved_schema.items():
+
+            if isinstance(column_info, dict):
+
+                data_type = column_info.get(
+                    "data_type",
+                    column_info.get("dtype", "unknown")
+                )
+
+                name = column_info.get(
+                    "column_name",
+                    column_info.get(
+                        "original_name",
+                        column_name
+                    )
+                )
+
+            else:
+
+                name = column_name
+                data_type = column_info
+
+            normalized_schema.append({
+                "column_name": str(name),
+                "data_type": str(data_type)
+            })
+
+        return normalized_schema
+
+    raise TypeError(
+        "Unsupported approved schema format: "
+        f"{type(approved_schema).__name__}"
+    )
+
+
+# ==================================================
+# 3. NULL VALUE CHECK
 # ==================================================
 
 def run_null_check(snapshot_id):
@@ -68,7 +184,7 @@ def run_null_check(snapshot_id):
 
 
 # ==================================================
-# 3. DUPLICATE CHECK
+# 4. DUPLICATE CHECK
 # ==================================================
 
 def run_duplicate_check(snapshot_id):
@@ -100,7 +216,7 @@ def run_duplicate_check(snapshot_id):
 
 
 # ==================================================
-# 4. SCHEMA COMPARISON
+# 5. SCHEMA COMPARISON
 # ==================================================
 
 def run_schema_validation(
@@ -137,7 +253,7 @@ def run_schema_validation(
 
 
 # ==================================================
-# 5. DATA TYPE COMPARISON
+# 6. DATA TYPE COMPARISON
 # ==================================================
 
 def run_datatype_validation(
@@ -174,7 +290,7 @@ def run_datatype_validation(
 
 
 # ==================================================
-# 6. DATA VALUE VALIDATION
+# 7. DATA VALUE VALIDATION
 # ==================================================
 
 def run_value_validation(
@@ -194,9 +310,13 @@ def run_value_validation(
             "Incoming data must be a Pandas DataFrame."
         )
 
+    normalized_schema = normalize_approved_schema(
+        approved_schema
+    )
+
     result = validate_dataset_values(
         df=incoming_data,
-        approved_schema=approved_schema,
+        approved_schema=normalized_schema,
         mapping_result=mapping_result
     )
 
@@ -225,7 +345,9 @@ def run_value_validation(
 
     else:
         finding_status = "WARNING"
-        message = "Data value validation returned an unknown status."
+        message = (
+            "Data value validation returned an unknown status."
+        )
 
     finding = create_finding(
         check_name="DATA_VALUE_VALIDATION",
@@ -238,7 +360,7 @@ def run_value_validation(
 
 
 # ==================================================
-# 7. MAIN QUALITY AGENT
+# 8. MAIN QUALITY AGENT
 # ==================================================
 
 def quality_agent(state: WorkflowState):
@@ -371,19 +493,25 @@ def quality_agent(state: WorkflowState):
             }
 
         # ------------------------------------------
-        # STEP 6: VALIDATE VALUES AGAINST OLD SCHEMA
+        # STEP 6: NORMALIZE PREVIOUS APPROVED SCHEMA
         # ------------------------------------------
 
-        approved_schema = state.get(
+        raw_approved_schema = state.get(
             "previous_approved_schema"
+        )
+
+        approved_schema = normalize_approved_schema(
+            raw_approved_schema
         )
 
         mapping_result = state.get(
             "mapping_result"
         )
 
-        # Run only when a previous schema and confirmed
-        # column mappings are available.
+        # ------------------------------------------
+        # STEP 7: VALIDATE VALUES AGAINST OLD SCHEMA
+        # ------------------------------------------
+
         if (
             previous_snapshot_id
             and approved_schema
@@ -392,6 +520,9 @@ def quality_agent(state: WorkflowState):
         ):
 
             incoming_data = state.get("incoming_data")
+
+            if incoming_data is None:
+                incoming_data = state.get("standardized_data")
 
             if isinstance(incoming_data, pd.DataFrame):
 
@@ -427,7 +558,7 @@ def quality_agent(state: WorkflowState):
             }
 
         # ------------------------------------------
-        # STEP 7: INCLUDE SCHEMA MAPPING SUMMARY
+        # STEP 8: INCLUDE SCHEMA MAPPING SUMMARY
         # ------------------------------------------
 
         normalization_result = state.get(
@@ -441,7 +572,7 @@ def quality_agent(state: WorkflowState):
             )
 
         # ------------------------------------------
-        # STEP 8: CALCULATE OVERALL STATUS
+        # STEP 9: CALCULATE OVERALL STATUS
         # ------------------------------------------
 
         failed_checks = [
@@ -459,17 +590,13 @@ def quality_agent(state: WorkflowState):
             ]
         ]
 
-        if failed_checks:
+        if failed_checks or warning_checks:
             validation_status = "ISSUES_FOUND"
-
-        elif warning_checks:
-            validation_status = "ISSUES_FOUND"
-
         else:
             validation_status = "PASSED"
 
         # ------------------------------------------
-        # STEP 9: SUMMARY
+        # STEP 10: SUMMARY
         # ------------------------------------------
 
         passed_count = sum(
@@ -484,7 +611,7 @@ def quality_agent(state: WorkflowState):
         quality_results["warning_checks"] = len(warning_checks)
 
         # ------------------------------------------
-        # STEP 10: RETURN RESULTS
+        # STEP 11: RETURN RESULTS
         # ------------------------------------------
 
         return {
@@ -503,5 +630,6 @@ def quality_agent(state: WorkflowState):
             "validation_status": "FAILED",
             "workflow_status": "FAILED",
             "current_agent": "QUALITY_AGENT",
+            "next_agent": "QUALITY_AGENT",
             "errors": [str(error)]
         }

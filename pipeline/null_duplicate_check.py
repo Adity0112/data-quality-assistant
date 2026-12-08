@@ -6,26 +6,42 @@ from pipeline.ingestion import (
 
 from pipeline.snapshot_manager import (
     validate_snapshot_id,
-    get_latest_snapshots
+    get_latest_snapshots,
+    get_snapshot_info
 )
 
 from config.settings import snapshot_schema_table
 
 
-# ------------------------------------------------
-# 1. GET SNAPSHOT TABLE
-# ------------------------------------------------
+# ============================================================
+# 1. GET ACTUAL DATA TABLE FOR A SNAPSHOT
+# ============================================================
 
-def get_snapshot_table():
+def get_snapshot_data_table(snapshot_id):
+    """
+    Retrieve the individual Delta table containing
+    the actual rows for this snapshot.
 
-    from config.settings import bronze_history_table
+    Do not use the central snapshot metadata table here.
+    """
 
-    return get_full_table_name(bronze_history_table)
+    snapshot_id = validate_snapshot_id(snapshot_id)
+
+    snapshot_info = get_snapshot_info(snapshot_id)
+
+    snapshot_table_name = snapshot_info["snapshot_table"]
+
+    if not snapshot_table_name:
+        raise ValueError(
+            f"No storage table found for snapshot: {snapshot_id}"
+        )
+
+    return get_full_table_name(snapshot_table_name)
 
 
-# ------------------------------------------------
-# 2. GET COLUMNS FOR A PARTICULAR SNAPSHOT
-# ------------------------------------------------
+# ============================================================
+# 2. GET BUSINESS COLUMNS FOR A SNAPSHOT
+# ============================================================
 
 def get_snapshot_columns(snapshot_id):
 
@@ -46,22 +62,24 @@ def get_snapshot_columns(snapshot_id):
 
     if not columns:
         raise ValueError(
-            "No schema information found for this snapshot."
+            f"No schema information found for snapshot: {snapshot_id}"
         )
 
     return columns
 
 
-# ------------------------------------------------
+# ============================================================
 # 3. CHECK NULL VALUES
-# ------------------------------------------------
+# ============================================================
 
 def check_null_values(snapshot_id):
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    history_table = get_snapshot_table()
+    # Get the correct individual snapshot table.
+    snapshot_table = get_snapshot_data_table(snapshot_id)
 
+    # Get only the original business columns.
     columns = get_snapshot_columns(snapshot_id)
 
     null_expressions = []
@@ -73,8 +91,11 @@ def check_null_values(snapshot_id):
         null_expressions.append(
             f"""
             SUM(
-                CASE WHEN {safe_column} IS NULL
-                THEN 1 ELSE 0 END
+                CASE
+                    WHEN {safe_column} IS NULL
+                    THEN 1
+                    ELSE 0
+                END
             ) AS `{column}`
             """
         )
@@ -83,14 +104,16 @@ def check_null_values(snapshot_id):
         SELECT
             COUNT(*) AS total_rows,
             {", ".join(null_expressions)}
-        FROM {history_table}
+        FROM {snapshot_table}
         WHERE snapshot_id = '{snapshot_id}'
     """
 
     rows = execute_query(query)
 
     if not rows or rows[0][0] == 0:
-        raise ValueError("Snapshot contains no records.")
+        raise ValueError(
+            f"Snapshot contains no records: {snapshot_id}"
+        )
 
     total_rows = rows[0][0]
 
@@ -121,16 +144,18 @@ def check_null_values(snapshot_id):
     }
 
 
-# ------------------------------------------------
+# ============================================================
 # 4. CHECK DUPLICATE ROWS
-# ------------------------------------------------
+# ============================================================
 
 def check_duplicates(snapshot_id):
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    history_table = get_snapshot_table()
+    # Get the correct individual snapshot table.
+    snapshot_table = get_snapshot_data_table(snapshot_id)
 
+    # Use original business columns only.
     columns = get_snapshot_columns(snapshot_id)
 
     column_list = ", ".join(
@@ -142,7 +167,7 @@ def check_duplicates(snapshot_id):
         SELECT
             (
                 SELECT COUNT(*)
-                FROM {history_table}
+                FROM {snapshot_table}
                 WHERE snapshot_id = '{snapshot_id}'
             ) AS total_rows,
 
@@ -150,7 +175,7 @@ def check_duplicates(snapshot_id):
 
         FROM (
             SELECT COUNT(*) AS row_count
-            FROM {history_table}
+            FROM {snapshot_table}
             WHERE snapshot_id = '{snapshot_id}'
             GROUP BY {column_list}
             HAVING COUNT(*) > 1
@@ -160,7 +185,9 @@ def check_duplicates(snapshot_id):
     rows = execute_query(query)
 
     if not rows:
-        raise ValueError("Unable to check duplicate records.")
+        raise ValueError(
+            f"Unable to check duplicate records: {snapshot_id}"
+        )
 
     total_rows = rows[0][0] or 0
     duplicate_count = rows[0][1] or 0
@@ -173,9 +200,9 @@ def check_duplicates(snapshot_id):
     }
 
 
-# ------------------------------------------------
+# ============================================================
 # 5. RUN BOTH CHECKS
-# ------------------------------------------------
+# ============================================================
 
 def run_null_duplicate_check(snapshot_id):
 
@@ -196,9 +223,9 @@ def run_null_duplicate_check(snapshot_id):
     }
 
 
-# ------------------------------------------------
+# ============================================================
 # 6. COMPARE NULL VALUES BETWEEN LATEST SNAPSHOTS
-# ------------------------------------------------
+# ============================================================
 
 def compare_latest_snapshot_nulls(source_table=None):
 
@@ -237,7 +264,10 @@ def compare_latest_snapshot_nulls(source_table=None):
         previous_count = previous_nulls.get(column)
         latest_count = latest_nulls.get(column)
 
-        if previous_count is not None and latest_count is not None:
+        if (
+            previous_count is not None
+            and latest_count is not None
+        ):
 
             difference = latest_count - previous_count
 
