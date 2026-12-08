@@ -5,7 +5,8 @@ from pipeline.null_duplicate_check import (
 )
 
 from pipeline.datatypecheck import (
-    run_datatype_check
+    run_datatype_check,
+    validate_dataset_values
 )
 
 from pipeline.schema_check import (
@@ -16,6 +17,8 @@ from agent.state import (
     WorkflowState,
     AgentFinding
 )
+
+import pandas as pd
 
 
 # ==================================================
@@ -28,10 +31,6 @@ def create_finding(
     message,
     details=None
 ):
-    """
-    Create a consistent finding for the workflow.
-    """
-
     return AgentFinding(
         check_name=check_name,
         status=status,
@@ -48,27 +47,16 @@ def run_null_check(snapshot_id):
 
     result = check_null_values(snapshot_id)
 
-    has_nulls = result.get(
-        "has_null_values",
-        False
-    )
-
-    null_results = result.get(
-        "null_results",
-        []
-    )
+    has_nulls = result.get("has_null_values", False)
 
     if has_nulls:
-
         finding = create_finding(
             check_name="NULL_VALUE_CHECK",
             status="WARNING",
             message="Null values were found in the dataset.",
             details=result
         )
-
     else:
-
         finding = create_finding(
             check_name="NULL_VALUE_CHECK",
             status="PASSED",
@@ -87,18 +75,10 @@ def run_duplicate_check(snapshot_id):
 
     result = check_duplicates(snapshot_id)
 
-    has_duplicates = result.get(
-        "has_duplicates",
-        False
-    )
-
-    duplicate_count = result.get(
-        "duplicate_count",
-        0
-    )
+    has_duplicates = result.get("has_duplicates", False)
+    duplicate_count = result.get("duplicate_count", 0)
 
     if has_duplicates:
-
         finding = create_finding(
             check_name="DUPLICATE_CHECK",
             status="FAILED",
@@ -108,9 +88,7 @@ def run_duplicate_check(snapshot_id):
             ),
             details=result
         )
-
     else:
-
         finding = create_finding(
             check_name="DUPLICATE_CHECK",
             status="PASSED",
@@ -122,52 +100,7 @@ def run_duplicate_check(snapshot_id):
 
 
 # ==================================================
-# 4. DATA TYPE COMPARISON
-# ==================================================
-
-def run_datatype_validation(
-    previous_snapshot_id,
-    current_snapshot_id
-):
-
-    result = run_datatype_check(
-        previous_snapshot_id,
-        current_snapshot_id
-    )
-
-    has_issues = result.get(
-        "has_datatype_issues",
-        False
-    )
-
-    datatype_changes = result.get(
-        "datatype_changes",
-        []
-    )
-
-    if has_issues:
-
-        finding = create_finding(
-            check_name="DATATYPE_CHECK",
-            status="FAILED",
-            message="Data type changes or issues were detected.",
-            details=result
-        )
-
-    else:
-
-        finding = create_finding(
-            check_name="DATATYPE_CHECK",
-            status="PASSED",
-            message="No data type issues were detected.",
-            details=result
-        )
-
-    return result, finding
-
-
-# ==================================================
-# 5. SCHEMA COMPARISON
+# 4. SCHEMA COMPARISON
 # ==================================================
 
 def run_schema_validation(
@@ -180,22 +113,19 @@ def run_schema_validation(
         current_snapshot_id
     )
 
-    has_changes = result.get(
-        "has_changes",
-        False
-    )
+    has_changes = result.get("has_schema_changes", False)
 
     if has_changes:
-
         finding = create_finding(
             check_name="SCHEMA_CHECK",
             status="WARNING",
-            message="Schema changes were detected between snapshots.",
+            message=(
+                "Schema changes were detected. "
+                "The changes are recorded for review."
+            ),
             details=result
         )
-
     else:
-
         finding = create_finding(
             check_name="SCHEMA_CHECK",
             status="PASSED",
@@ -207,23 +137,123 @@ def run_schema_validation(
 
 
 # ==================================================
-# 6. MAIN QUALITY AGENT
+# 5. DATA TYPE COMPARISON
+# ==================================================
+
+def run_datatype_validation(
+    previous_snapshot_id,
+    current_snapshot_id
+):
+
+    result = run_datatype_check(
+        previous_snapshot_id,
+        current_snapshot_id
+    )
+
+    has_changes = result.get("has_datatype_changes", False)
+
+    if has_changes:
+        finding = create_finding(
+            check_name="DATATYPE_COMPARISON",
+            status="WARNING",
+            message=(
+                "Data type or column changes were detected "
+                "between the snapshots."
+            ),
+            details=result
+        )
+    else:
+        finding = create_finding(
+            check_name="DATATYPE_COMPARISON",
+            status="PASSED",
+            message="No data type changes were detected.",
+            details=result
+        )
+
+    return result, finding
+
+
+# ==================================================
+# 6. DATA VALUE VALIDATION
+# ==================================================
+
+def run_value_validation(
+    incoming_data,
+    approved_schema,
+    mapping_result
+):
+    """
+    Validate incoming values against the previous
+    approved schema.
+
+    This function does not modify or convert the data.
+    """
+
+    if not isinstance(incoming_data, pd.DataFrame):
+        raise TypeError(
+            "Incoming data must be a Pandas DataFrame."
+        )
+
+    result = validate_dataset_values(
+        df=incoming_data,
+        approved_schema=approved_schema,
+        mapping_result=mapping_result
+    )
+
+    status = result.get("status", "UNKNOWN")
+
+    if status == "REVIEW_REQUIRED":
+        finding_status = "REVIEW_REQUIRED"
+        message = (
+            "Some values require analyst review, "
+            "including potentially ambiguous date values."
+        )
+
+    elif status == "ISSUES_FOUND":
+        finding_status = "FAILED"
+        message = (
+            "Values were found that do not match "
+            "the previous approved data types."
+        )
+
+    elif status == "PASSED":
+        finding_status = "PASSED"
+        message = (
+            "Incoming values match the previous "
+            "approved data types."
+        )
+
+    else:
+        finding_status = "WARNING"
+        message = "Data value validation returned an unknown status."
+
+    finding = create_finding(
+        check_name="DATA_VALUE_VALIDATION",
+        status=finding_status,
+        message=message,
+        details=result
+    )
+
+    return result, finding
+
+
+# ==================================================
+# 7. MAIN QUALITY AGENT
 # ==================================================
 
 def quality_agent(state: WorkflowState):
     """
-    Quality Agent.
+    Quality Agent responsibilities:
 
-    Responsibilities:
+    1. Check null values.
+    2. Check duplicate records.
+    3. Compare snapshot schemas.
+    4. Compare data types.
+    5. Validate values against the previous approved schema.
+    6. Collect findings.
+    7. Return combined quality results.
 
-        1. Check null values.
-        2. Check duplicate records.
-        3. Compare data types.
-        4. Compare schemas.
-        5. Collect validation findings.
-        6. Return a combined quality result.
-
-    All validation logic is reused from pipeline modules.
+    Schema changes are reported, not automatically rejected.
     """
 
     try:
@@ -237,18 +267,7 @@ def quality_agent(state: WorkflowState):
         )
 
         # ------------------------------------------
-        # STEP 1: Validate required snapshot
-        # ------------------------------------------
-
-        if not current_snapshot_id:
-
-            raise ValueError(
-                "Current snapshot ID is required "
-                "before quality checks can run."
-            )
-
-        # ------------------------------------------
-        # STEP 2: Do not proceed during pending review
+        # STEP 1: APPROVAL CHECKS
         # ------------------------------------------
 
         if state.get("mapping_approval_required"):
@@ -269,12 +288,21 @@ def quality_agent(state: WorkflowState):
                 "errors": []
             }
 
-        findings = []
+        # ------------------------------------------
+        # STEP 2: SNAPSHOT VALIDATION
+        # ------------------------------------------
 
+        if not current_snapshot_id:
+            raise ValueError(
+                "Current snapshot ID is required "
+                "before quality checks can run."
+            )
+
+        findings = []
         quality_results = {}
 
         # ------------------------------------------
-        # STEP 3: NULL VALUE CHECK
+        # STEP 3: NULL CHECK
         # ------------------------------------------
 
         null_result, null_finding = run_null_check(
@@ -282,7 +310,6 @@ def quality_agent(state: WorkflowState):
         )
 
         quality_results["null_check"] = null_result
-
         findings.append(null_finding)
 
         # ------------------------------------------
@@ -294,11 +321,10 @@ def quality_agent(state: WorkflowState):
         )
 
         quality_results["duplicate_check"] = duplicate_result
-
         findings.append(duplicate_finding)
 
         # ------------------------------------------
-        # STEP 5: SCHEMA AND DATA TYPE COMPARISON
+        # STEP 5: COMPARE WITH PREVIOUS SNAPSHOT
         # ------------------------------------------
 
         if (
@@ -314,7 +340,6 @@ def quality_agent(state: WorkflowState):
             )
 
             quality_results["schema_check"] = schema_result
-
             findings.append(schema_finding)
 
             datatype_result, datatype_finding = (
@@ -325,7 +350,6 @@ def quality_agent(state: WorkflowState):
             )
 
             quality_results["datatype_check"] = datatype_result
-
             findings.append(datatype_finding)
 
         else:
@@ -334,56 +358,90 @@ def quality_agent(state: WorkflowState):
                 "status": "SKIPPED",
                 "message": (
                     "No previous approved snapshot is available "
-                    "for comparison."
+                    "for schema comparison."
                 )
             }
 
             quality_results["datatype_check"] = {
                 "status": "SKIPPED",
                 "message": (
-                    "Data type comparison requires a previous "
-                    "approved snapshot."
+                    "No previous approved snapshot is available "
+                    "for data type comparison."
                 )
             }
 
         # ------------------------------------------
-        # STEP 6: INCLUDE SCHEMA MAPPING VALIDATION
+        # STEP 6: VALIDATE VALUES AGAINST OLD SCHEMA
         # ------------------------------------------
 
-        mapping_validation = state.get(
-            "normalization_result"
+        approved_schema = state.get(
+            "previous_approved_schema"
         )
 
-        if mapping_validation:
+        mapping_result = state.get(
+            "mapping_result"
+        )
 
-            quality_results["mapping_validation"] = (
-                mapping_validation
-            )
+        # Run only when a previous schema and confirmed
+        # column mappings are available.
+        if (
+            previous_snapshot_id
+            and approved_schema
+            and isinstance(mapping_result, dict)
+            and isinstance(mapping_result.get("mappings"), list)
+        ):
 
-            mapping_status = mapping_validation.get(
-                "status",
-                "UNKNOWN"
-            )
+            incoming_data = state.get("incoming_data")
 
-            if mapping_status in [
-                "ISSUES_FOUND",
-                "FAILED"
-            ]:
+            if isinstance(incoming_data, pd.DataFrame):
 
-                findings.append(
-                    create_finding(
-                        check_name="SCHEMA_MAPPING_VALIDATION",
-                        status="WARNING",
-                        message=(
-                            "Schema mapping validation "
-                            "reported changes or issues."
-                        ),
-                        details=mapping_validation
+                value_result, value_finding = (
+                    run_value_validation(
+                        incoming_data,
+                        approved_schema,
+                        mapping_result
                     )
                 )
 
+                quality_results["value_validation"] = value_result
+                findings.append(value_finding)
+
+            else:
+
+                quality_results["value_validation"] = {
+                    "status": "SKIPPED",
+                    "message": (
+                        "Incoming DataFrame is unavailable "
+                        "for value validation."
+                    )
+                }
+
+        else:
+
+            quality_results["value_validation"] = {
+                "status": "SKIPPED",
+                "message": (
+                    "Previous approved schema or confirmed "
+                    "column mappings are unavailable."
+                )
+            }
+
         # ------------------------------------------
-        # STEP 7: DETERMINE OVERALL QUALITY STATUS
+        # STEP 7: INCLUDE SCHEMA MAPPING SUMMARY
+        # ------------------------------------------
+
+        normalization_result = state.get(
+            "normalization_result"
+        )
+
+        if normalization_result:
+
+            quality_results["mapping_validation"] = (
+                normalization_result
+            )
+
+        # ------------------------------------------
+        # STEP 8: CALCULATE OVERALL STATUS
         # ------------------------------------------
 
         failed_checks = [
@@ -402,37 +460,32 @@ def quality_agent(state: WorkflowState):
         ]
 
         if failed_checks:
-
             validation_status = "ISSUES_FOUND"
 
         elif warning_checks:
-
             validation_status = "ISSUES_FOUND"
 
         else:
-
             validation_status = "PASSED"
 
         # ------------------------------------------
-        # STEP 8: FINAL RESULTS
+        # STEP 9: SUMMARY
         # ------------------------------------------
 
-        quality_results["overall_status"] = validation_status
-
-        quality_results["total_checks"] = len(findings)
-
-        quality_results["passed_checks"] = sum(
+        passed_count = sum(
             finding.status == "PASSED"
             for finding in findings
         )
 
-        quality_results["failed_checks"] = len(
-            failed_checks
-        )
+        quality_results["overall_status"] = validation_status
+        quality_results["total_checks"] = len(findings)
+        quality_results["passed_checks"] = passed_count
+        quality_results["failed_checks"] = len(failed_checks)
+        quality_results["warning_checks"] = len(warning_checks)
 
-        quality_results["warning_checks"] = len(
-            warning_checks
-        )
+        # ------------------------------------------
+        # STEP 10: RETURN RESULTS
+        # ------------------------------------------
 
         return {
             "quality_results": quality_results,
@@ -440,7 +493,8 @@ def quality_agent(state: WorkflowState):
             "validation_status": validation_status,
             "workflow_status": "IN_PROGRESS",
             "current_agent": "QUALITY_AGENT",
-            "next_agent": "COMPARISON_AGENT"
+            "next_agent": "COMPARISON_AGENT",
+            "errors": []
         }
 
     except Exception as error:
@@ -449,7 +503,5 @@ def quality_agent(state: WorkflowState):
             "validation_status": "FAILED",
             "workflow_status": "FAILED",
             "current_agent": "QUALITY_AGENT",
-            "errors": [
-                str(error)
-            ]
+            "errors": [str(error)]
         }

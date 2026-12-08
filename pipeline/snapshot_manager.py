@@ -1,11 +1,13 @@
 
 import uuid
+import hashlib
 
 from pipeline.ingestion import (
     get_connection,
     get_full_table_name,
     execute_query,
-    get_table_schema
+    get_table_schema,
+    get_table_row_count
 )
 
 from config.settings import (
@@ -14,9 +16,9 @@ from config.settings import (
 )
 
 
-# ------------------------------------------------
+# ============================================================
 # 1. HELPER FUNCTIONS
-# ------------------------------------------------
+# ============================================================
 
 def validate_snapshot_id(snapshot_id):
 
@@ -32,31 +34,336 @@ def validate_snapshot_id(snapshot_id):
 
 def escape_sql_string(value):
 
+    if value is None:
+        return ""
+
     return str(value).replace("'", "''")
 
 
 def quote_column(column_name):
 
+    if not isinstance(column_name, str) or not column_name:
+        raise ValueError("Invalid column name.")
+
     return f"`{column_name.replace('`', '``')}`"
 
 
-# ------------------------------------------------
-# 2. GET SNAPSHOT TABLE
-# ------------------------------------------------
+def validate_source_table(source_table):
+    """
+    Source table must be a simple Databricks table name.
+    """
+
+    if (
+        not isinstance(source_table, str)
+        or not source_table.strip()
+    ):
+        raise ValueError("Source table name is required.")
+
+    source_table = source_table.strip()
+
+    if not source_table.replace("_", "").isalnum():
+        raise ValueError(
+            f"Invalid source table name: {source_table}"
+        )
+
+    return source_table
+
+
+def get_dataset_id(source_table):
+    """
+    Find the registered dataset ID for a source table.
+
+    Returns None if the source has not been registered.
+    """
+
+    try:
+        from pipeline.dataset_registry import (
+            get_dataset_by_source
+        )
+
+        dataset = get_dataset_by_source(
+            "DATABRICKS_TABLE",
+            source_table
+        )
+
+        if dataset:
+            return dataset["dataset_id"]
+
+    except Exception:
+        raise
+
+    return None
+
+
+def get_snapshot_storage_name(source_table, snapshot_id):
+    """
+    Generate a unique physical table name for each snapshot.
+
+    The source hash prevents long or similar source names
+    from creating conflicting table names.
+    """
+
+    source_hash = hashlib.sha256(
+        source_table.lower().encode("utf-8")
+    ).hexdigest()[:12]
+
+    snapshot_suffix = snapshot_id.replace("-", "")
+
+    return (
+        f"snapshot_{source_hash}_{snapshot_suffix}"
+    )
+
+
+# ============================================================
+# 2. CENTRAL METADATA TABLE NAMES
+# ============================================================
 
 def get_snapshot_table():
 
-    return get_full_table_name(bronze_history_table)
+    return get_full_table_name(
+        bronze_history_table
+    )
 
 
-# ------------------------------------------------
-# 3. CREATE BRONZE HISTORY TABLE
-# ------------------------------------------------
+def get_schema_history_table():
 
-def create_history_table(source_table):
+    return get_full_table_name(
+        snapshot_schema_table
+    )
+
+
+# ============================================================
+# 3. CREATE SNAPSHOT HISTORY METADATA TABLE
+# ============================================================
+
+def create_history_table(source_table=None):
+    """
+    Create the central snapshot metadata table.
+
+    Actual snapshot rows are NOT stored here.
+    Each snapshot gets its own Delta table.
+    """
+
+    history = get_snapshot_table()
+
+    query = f"""
+        CREATE TABLE IF NOT EXISTS {history} (
+
+            dataset_id STRING,
+            snapshot_id STRING,
+            source_table STRING,
+            snapshot_table STRING,
+            snapshot_timestamp TIMESTAMP,
+            total_records BIGINT,
+            total_columns INT,
+            approval_status STRING
+
+        )
+        USING DELTA
+    """
+
+    execute_query(query)
+
+    # Support an older snapshot_history table by adding
+    # any missing metadata columns.
+
+    existing_columns = {
+        column["column_name"].lower()
+        for column in get_table_schema(bronze_history_table)
+    }
+
+    required_columns = {
+        "dataset_id": "STRING",
+        "snapshot_id": "STRING",
+        "source_table": "STRING",
+        "snapshot_table": "STRING",
+        "snapshot_timestamp": "TIMESTAMP",
+        "total_records": "BIGINT",
+        "total_columns": "INT",
+        "approval_status": "STRING"
+    }
+
+    for column_name, data_type in required_columns.items():
+
+        if column_name not in existing_columns:
+
+            execute_query(f"""
+                ALTER TABLE {history}
+                ADD COLUMNS (
+                    {quote_column(column_name)} {data_type}
+                )
+            """)
+
+            existing_columns.add(column_name)
+
+    return {
+        "history_table": bronze_history_table,
+        "status": "CREATED_OR_ALREADY_EXISTS"
+    }
+
+
+# ============================================================
+# 4. CREATE CENTRAL SCHEMA HISTORY TABLE
+# ============================================================
+
+def create_snapshot_schema_table():
+    """
+    Store the schema of every individual snapshot.
+    """
+
+    schema_table = get_schema_history_table()
+
+    query = f"""
+        CREATE TABLE IF NOT EXISTS {schema_table} (
+
+            dataset_id STRING,
+            snapshot_id STRING,
+            source_table STRING,
+            column_name STRING,
+            data_type STRING,
+            snapshot_timestamp TIMESTAMP
+
+        )
+        USING DELTA
+    """
+
+    execute_query(query)
+
+    existing_columns = {
+        column["column_name"].lower()
+        for column in get_table_schema(snapshot_schema_table)
+    }
+
+    required_columns = {
+        "dataset_id": "STRING",
+        "snapshot_id": "STRING",
+        "source_table": "STRING",
+        "column_name": "STRING",
+        "data_type": "STRING",
+        "snapshot_timestamp": "TIMESTAMP"
+    }
+
+    for column_name, data_type in required_columns.items():
+
+        if column_name not in existing_columns:
+
+            execute_query(f"""
+                ALTER TABLE {schema_table}
+                ADD COLUMNS (
+                    {quote_column(column_name)} {data_type}
+                )
+            """)
+
+            existing_columns.add(column_name)
+
+    return {
+        "schema_table": snapshot_schema_table,
+        "status": "CREATED_OR_ALREADY_EXISTS"
+    }
+
+
+# ============================================================
+# 5. SAVE SNAPSHOT SCHEMA
+# ============================================================
+
+def save_snapshot_schema(
+    snapshot_id,
+    source_table,
+    source_schema,
+    dataset_id=None
+):
+    """
+    Save column names and data types for one snapshot.
+    """
+
+    snapshot_id = validate_snapshot_id(snapshot_id)
+    source_table = validate_source_table(source_table)
+
+    if not source_schema:
+        raise ValueError("Source schema is empty.")
+
+    create_snapshot_schema_table()
+
+    schema_table = get_schema_history_table()
+
+    safe_snapshot_id = escape_sql_string(snapshot_id)
+    safe_source_table = escape_sql_string(source_table)
+    safe_dataset_id = escape_sql_string(dataset_id)
+
+    values = []
+
+    for column in source_schema:
+
+        column_name = escape_sql_string(
+            column["column_name"]
+        )
+
+        data_type = escape_sql_string(
+            column["data_type"]
+        )
+
+        values.append(f"""
+            (
+                '{safe_dataset_id}',
+                '{safe_snapshot_id}',
+                '{safe_source_table}',
+                '{column_name}',
+                '{data_type}',
+                CURRENT_TIMESTAMP()
+            )
+        """)
+
+    query = f"""
+        INSERT INTO {schema_table}
+        (
+            dataset_id,
+            snapshot_id,
+            source_table,
+            column_name,
+            data_type,
+            snapshot_timestamp
+        )
+        VALUES {", ".join(values)}
+    """
+
+    execute_query(query)
+
+    return {
+        "dataset_id": dataset_id,
+        "snapshot_id": snapshot_id,
+        "saved_columns": len(values),
+        "status": "SUCCESS"
+    }
+
+
+# ============================================================
+# 6. CREATE INDIVIDUAL SNAPSHOT DATA TABLE
+# ============================================================
+
+def create_snapshot_data_table(
+    source_table,
+    snapshot_id,
+    dataset_id=None
+):
+    """
+    Create an independent Delta table for one snapshot.
+
+    The original source table is only read.
+    """
+
+    source_table = validate_source_table(source_table)
+    snapshot_id = validate_snapshot_id(snapshot_id)
 
     source = get_full_table_name(source_table)
-    history = get_snapshot_table()
+
+    snapshot_table_name = get_snapshot_storage_name(
+        source_table,
+        snapshot_id
+    )
+
+    snapshot_table = get_full_table_name(
+        snapshot_table_name
+    )
 
     source_schema = get_table_schema(source_table)
 
@@ -67,7 +374,8 @@ def create_history_table(source_table):
         "row_id",
         "snapshot_id",
         "snapshot_timestamp",
-        "source_table"
+        "source_table",
+        "dataset_id"
     }
 
     source_columns = {
@@ -80,224 +388,216 @@ def create_history_table(source_table):
             "Source table contains a reserved snapshot column."
         )
 
+    source_column_list = ", ".join(
+        quote_column(column["column_name"])
+        for column in source_schema
+    )
+
+    safe_snapshot_id = escape_sql_string(snapshot_id)
+    safe_source_table = escape_sql_string(source_table)
+    safe_dataset_id = escape_sql_string(dataset_id)
+
     query = f"""
-        CREATE TABLE IF NOT EXISTS {history}
+        CREATE TABLE {snapshot_table}
         USING DELTA
         AS
         SELECT
-            *,
-            CAST(NULL AS STRING) AS row_id,
-            CAST(NULL AS STRING) AS snapshot_id,
-            CAST(NULL AS TIMESTAMP) AS snapshot_timestamp,
-            CAST(NULL AS STRING) AS source_table
+            {source_column_list},
+
+            uuid() AS row_id,
+
+            '{safe_dataset_id}' AS dataset_id,
+
+            '{safe_snapshot_id}' AS snapshot_id,
+
+            CURRENT_TIMESTAMP() AS snapshot_timestamp,
+
+            '{safe_source_table}' AS source_table
+
         FROM {source}
-        WHERE 1 = 0
-    """
-
-    execute_query(query)
-
-    history_schema = get_table_schema(bronze_history_table)
-
-    history_columns = {
-        column["column_name"].lower()
-        for column in history_schema
-    }
-
-    metadata_columns = {
-        "row_id": "STRING",
-        "snapshot_id": "STRING",
-        "snapshot_timestamp": "TIMESTAMP",
-        "source_table": "STRING"
-    }
-
-    for column_name, data_type in metadata_columns.items():
-
-        if column_name not in history_columns:
-
-            execute_query(f"""
-                ALTER TABLE {history}
-                ADD COLUMNS ({quote_column(column_name)} {data_type})
-            """)
-
-            history_columns.add(column_name)
-
-    for column in source_schema:
-
-        column_name = column["column_name"]
-        data_type = column["data_type"]
-
-        if column_name.lower() not in history_columns:
-
-            execute_query(f"""
-                ALTER TABLE {history}
-                ADD COLUMNS ({quote_column(column_name)} {data_type})
-            """)
-
-            history_columns.add(column_name.lower())
-
-    return {
-        "history_table": bronze_history_table,
-        "status": "CREATED_OR_ALREADY_EXISTS"
-    }
-
-
-# ------------------------------------------------
-# 4. CREATE SNAPSHOT SCHEMA TABLE
-# ------------------------------------------------
-
-def create_snapshot_schema_table():
-
-    schema_table = get_full_table_name(snapshot_schema_table)
-
-    query = f"""
-        CREATE TABLE IF NOT EXISTS {schema_table} (
-            snapshot_id STRING,
-            source_table STRING,
-            column_name STRING,
-            data_type STRING,
-            snapshot_timestamp TIMESTAMP
-        )
-        USING DELTA
     """
 
     execute_query(query)
 
     return {
-        "schema_table": snapshot_schema_table,
-        "status": "CREATED_OR_ALREADY_EXISTS"
+        "snapshot_table": snapshot_table_name,
+        "total_columns": len(source_schema) + 5,
+        "source_columns": len(source_schema),
+        "status": "SUCCESS"
     }
 
 
-# ------------------------------------------------
-# 5. SAVE SNAPSHOT SCHEMA
-# ------------------------------------------------
+# ============================================================
+# 7. SAVE SNAPSHOT METADATA
+# ============================================================
 
-def save_snapshot_schema(
+def save_snapshot_metadata(
+    dataset_id,
     snapshot_id,
     source_table,
-    source_schema
+    snapshot_table,
+    total_records,
+    total_columns
 ):
+    """
+    Store metadata describing the snapshot.
+    """
 
-    snapshot_id = validate_snapshot_id(snapshot_id)
+    create_history_table()
 
-    create_snapshot_schema_table()
+    history = get_snapshot_table()
 
-    schema_table = get_full_table_name(snapshot_schema_table)
-
-    values = []
-
-    for column in source_schema:
-
-        values.append(f"""
-            (
-                '{escape_sql_string(snapshot_id)}',
-                '{escape_sql_string(source_table)}',
-                '{escape_sql_string(column["column_name"])}',
-                '{escape_sql_string(column["data_type"])}',
-                CURRENT_TIMESTAMP()
-            )
-        """)
-
-    if not values:
-        raise ValueError("Source schema is empty.")
+    safe_dataset_id = escape_sql_string(dataset_id)
+    safe_snapshot_id = escape_sql_string(snapshot_id)
+    safe_source_table = escape_sql_string(source_table)
+    safe_snapshot_table = escape_sql_string(snapshot_table)
 
     query = f"""
-        INSERT INTO {schema_table}
-        VALUES {", ".join(values)}
+        INSERT INTO {history}
+        (
+            dataset_id,
+            snapshot_id,
+            source_table,
+            snapshot_table,
+            snapshot_timestamp,
+            total_records,
+            total_columns,
+            approval_status
+        )
+        VALUES
+        (
+            '{safe_dataset_id}',
+            '{safe_snapshot_id}',
+            '{safe_source_table}',
+            '{safe_snapshot_table}',
+            CURRENT_TIMESTAMP(),
+            {int(total_records)},
+            {int(total_columns)},
+            'PENDING_APPROVAL'
+        )
     """
 
     execute_query(query)
 
     return {
         "snapshot_id": snapshot_id,
-        "saved_columns": len(values),
+        "approval_status": "PENDING_APPROVAL",
         "status": "SUCCESS"
     }
 
 
-# ------------------------------------------------
-# 6. SAVE BRONZE SNAPSHOT
-# ------------------------------------------------
+# ============================================================
+# 8. SAVE BRONZE SNAPSHOT
+# ============================================================
 
 def save_bronze_snapshot(source_table):
+    """
+    Save a new independent snapshot for a registered dataset.
+
+    Flow:
+        1. Identify dataset.
+        2. Read source schema.
+        3. Create snapshot-specific Delta table.
+        4. Save schema metadata.
+        5. Save snapshot metadata.
+    """
+
+    source_table = validate_source_table(source_table)
 
     source_schema = get_table_schema(source_table)
 
     if not source_schema:
         raise ValueError("Source table has no columns.")
 
-    create_history_table(source_table)
+    # Find the dataset registration.
 
-    source = get_full_table_name(source_table)
-    history = get_snapshot_table()
+    dataset_id = get_dataset_id(source_table)
+
+    if not dataset_id:
+        raise ValueError(
+            f"Dataset '{source_table}' is not registered. "
+            "Register the dataset before creating a snapshot."
+        )
 
     snapshot_id = str(uuid.uuid4())
 
-    columns = [
-        quote_column(column["column_name"])
-        for column in source_schema
-    ]
+    # Read the current source row count.
 
-    column_list = ", ".join(columns)
+    total_records = get_table_row_count(source_table)
 
-    safe_snapshot_id = escape_sql_string(snapshot_id)
-    safe_source_table = escape_sql_string(source_table)
+    # Create independent snapshot storage.
 
-    insert_query = f"""
-        INSERT INTO {history}
-        (
-            {column_list},
-            row_id,
-            snapshot_id,
-            snapshot_timestamp,
-            source_table
-        )
-        SELECT
-            {column_list},
-            uuid() AS row_id,
-            '{safe_snapshot_id}' AS snapshot_id,
-            CURRENT_TIMESTAMP() AS snapshot_timestamp,
-            '{safe_source_table}' AS source_table
-        FROM {source}
-    """
+    snapshot_result = create_snapshot_data_table(
+        source_table,
+        snapshot_id,
+        dataset_id
+    )
 
-    execute_query(insert_query)
+    snapshot_table = snapshot_result["snapshot_table"]
+
+    # Save schema history.
 
     save_snapshot_schema(
         snapshot_id,
         source_table,
-        source_schema
+        source_schema,
+        dataset_id
+    )
+
+    # Save central snapshot metadata.
+
+    save_snapshot_metadata(
+        dataset_id=dataset_id,
+        snapshot_id=snapshot_id,
+        source_table=source_table,
+        snapshot_table=snapshot_table,
+        total_records=total_records,
+        total_columns=len(source_schema)
     )
 
     return {
+        "dataset_id": dataset_id,
         "source_table": source_table,
-        "history_table": bronze_history_table,
+        "snapshot_table": snapshot_table,
         "snapshot_id": snapshot_id,
+        "total_records": total_records,
         "total_columns": len(source_schema),
         "row_id_generated": True,
+        "approval_status": "PENDING_APPROVAL",
         "status": "SUCCESS"
     }
 
 
-# ------------------------------------------------
-# 7. GET SNAPSHOT HISTORY
-# ------------------------------------------------
+# ============================================================
+# 9. GET SNAPSHOT HISTORY
+# ============================================================
 
 def get_bronze_history(source_table=None):
+
+    create_history_table()
 
     history = get_snapshot_table()
 
     query = f"""
         SELECT
+            dataset_id,
             snapshot_id,
             snapshot_timestamp,
             source_table,
-            COUNT(*) AS total_records
+            snapshot_table,
+            total_records,
+            total_columns,
+            approval_status
+
         FROM {history}
+
         WHERE snapshot_id IS NOT NULL
+          AND snapshot_table IS NOT NULL
     """
 
     if source_table:
+
+        source_table = validate_source_table(source_table)
 
         safe_source_table = escape_sql_string(source_table)
 
@@ -306,10 +606,6 @@ def get_bronze_history(source_table=None):
         """
 
     query += """
-        GROUP BY
-            snapshot_id,
-            snapshot_timestamp,
-            source_table
         ORDER BY snapshot_timestamp DESC
     """
 
@@ -320,33 +616,42 @@ def get_bronze_history(source_table=None):
     for row in rows:
 
         history_records.append({
-            "snapshot_id": row[0],
-            "snapshot_timestamp": str(row[1]),
-            "source_table": row[2],
-            "total_records": row[3]
+            "dataset_id": row[0],
+            "snapshot_id": row[1],
+            "snapshot_timestamp": str(row[2]),
+            "source_table": row[3],
+            "snapshot_table": row[4],
+            "total_records": row[5],
+            "total_columns": row[6],
+            "approval_status": row[7]
         })
 
     return history_records
 
 
-# ------------------------------------------------
-# 8. GET INFORMATION ABOUT ONE SNAPSHOT
-# ------------------------------------------------
+# ============================================================
+# 10. GET INFORMATION ABOUT ONE SNAPSHOT
+# ============================================================
 
 def get_snapshot_info(snapshot_id):
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    schema_table = get_full_table_name(snapshot_schema_table)
     history = get_snapshot_table()
 
     query = f"""
         SELECT
+            dataset_id,
             source_table,
-            MAX(snapshot_timestamp)
-        FROM {schema_table}
+            snapshot_table,
+            snapshot_timestamp,
+            total_records,
+            total_columns,
+            approval_status
+
+        FROM {history}
+
         WHERE snapshot_id = '{snapshot_id}'
-        GROUP BY source_table
     """
 
     rows = execute_query(query)
@@ -358,33 +663,26 @@ def get_snapshot_info(snapshot_id):
 
     if len(rows) > 1:
         raise ValueError(
-            "Snapshot metadata contains multiple source tables."
+            f"Duplicate metadata found for snapshot: {snapshot_id}"
         )
 
-    source_table = rows[0][0]
-    snapshot_timestamp = rows[0][1]
-
-    count_query = f"""
-        SELECT COUNT(*)
-        FROM {history}
-        WHERE snapshot_id = '{snapshot_id}'
-    """
-
-    count_rows = execute_query(count_query)
-
-    total_records = count_rows[0][0] if count_rows else 0
+    row = rows[0]
 
     return {
         "snapshot_id": snapshot_id,
-        "source_table": source_table,
-        "snapshot_timestamp": str(snapshot_timestamp),
-        "total_records": total_records
+        "dataset_id": row[0],
+        "source_table": row[1],
+        "snapshot_table": row[2],
+        "snapshot_timestamp": str(row[3]),
+        "total_records": row[4],
+        "total_columns": row[5],
+        "approval_status": row[6]
     }
 
 
-# ------------------------------------------------
-# 9. VALIDATE TWO SNAPSHOTS BELONG TO SAME TABLE
-# ------------------------------------------------
+# ============================================================
+# 11. VALIDATE TWO SNAPSHOTS BELONG TO SAME DATASET
+# ============================================================
 
 def validate_same_table_snapshots(
     snapshot_id_1,
@@ -394,35 +692,47 @@ def validate_same_table_snapshots(
     snapshot_1 = get_snapshot_info(snapshot_id_1)
     snapshot_2 = get_snapshot_info(snapshot_id_2)
 
-    if snapshot_1["source_table"] != snapshot_2["source_table"]:
+    if (
+        snapshot_1["dataset_id"]
+        != snapshot_2["dataset_id"]
+    ):
 
         raise ValueError(
-            "Cannot compare snapshots from different tables. "
-            f"First table: {snapshot_1['source_table']}, "
-            f"Second table: {snapshot_2['source_table']}."
+            "Cannot compare snapshots from different datasets. "
+            f"First dataset: {snapshot_1['dataset_id']}, "
+            f"Second dataset: {snapshot_2['dataset_id']}."
         )
 
     return {
+        "dataset_id": snapshot_1["dataset_id"],
         "source_table": snapshot_1["source_table"],
         "snapshot_1": snapshot_1,
         "snapshot_2": snapshot_2
     }
 
 
-# ------------------------------------------------
-# 10. GET SNAPSHOT DATA
-# ------------------------------------------------
+# ============================================================
+# 12. GET SNAPSHOT DATA
+# ============================================================
 
 def get_snapshot_data(snapshot_id):
+    """
+    Retrieve rows from the individual snapshot Delta table.
+    """
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    history = get_snapshot_table()
+    snapshot_info = get_snapshot_info(snapshot_id)
+
+    snapshot_table_name = snapshot_info["snapshot_table"]
+
+    snapshot_table = get_full_table_name(
+        snapshot_table_name
+    )
 
     query = f"""
         SELECT *
-        FROM {history}
-        WHERE snapshot_id = '{snapshot_id}'
+        FROM {snapshot_table}
     """
 
     connection = get_connection()
@@ -454,11 +764,97 @@ def get_snapshot_data(snapshot_id):
         connection.close()
 
 
-# ------------------------------------------------
-# 11. GET LATEST TWO SNAPSHOTS
-# ------------------------------------------------
+# ============================================================
+# 13. UPDATE SNAPSHOT APPROVAL STATUS
+# ============================================================
+
+def update_snapshot_approval(
+    snapshot_id,
+    approval_status
+):
+    """
+    Update snapshot approval status.
+
+    Allowed statuses:
+        APPROVED
+        REJECTED
+        PENDING_APPROVAL
+    """
+
+    snapshot_id = validate_snapshot_id(snapshot_id)
+
+    approval_status = str(
+        approval_status
+    ).strip().upper()
+
+    allowed_statuses = {
+        "APPROVED",
+        "REJECTED",
+        "PENDING_APPROVAL"
+    }
+
+    if approval_status not in allowed_statuses:
+        raise ValueError(
+            f"Invalid approval status: {approval_status}"
+        )
+
+    # Confirm that the snapshot exists.
+
+    get_snapshot_info(snapshot_id)
+
+    history = get_snapshot_table()
+
+    query = f"""
+        UPDATE {history}
+
+        SET approval_status = '{approval_status}'
+
+        WHERE snapshot_id = '{snapshot_id}'
+    """
+
+    execute_query(query)
+
+    return {
+        "snapshot_id": snapshot_id,
+        "approval_status": approval_status,
+        "status": "SUCCESS"
+    }
+
+
+# ============================================================
+# 14. APPROVE SNAPSHOT
+# ============================================================
+
+def approve_snapshot(snapshot_id):
+
+    return update_snapshot_approval(
+        snapshot_id,
+        "APPROVED"
+    )
+
+
+# ============================================================
+# 15. GET LATEST TWO SNAPSHOTS
+# ============================================================
 
 def get_latest_snapshots(source_table=None):
+    """
+    Get the latest two snapshots for one dataset.
+
+    The previous snapshot must be APPROVED.
+    The latest snapshot can be pending approval.
+    """
+
+    if not source_table:
+        return {
+            "message": (
+                "Please specify a source_table "
+                "to retrieve its snapshot history."
+            ),
+            "snapshots": []
+        }
+
+    source_table = validate_source_table(source_table)
 
     history = get_bronze_history(source_table)
 
@@ -469,36 +865,47 @@ def get_latest_snapshots(source_table=None):
             "snapshots": []
         }
 
-    # Do not compare snapshots from different tables.
-    if source_table is None:
+    latest_snapshot = history[0]
 
-        available_tables = {
-            item["source_table"]
-            for item in history
-        }
+    approved_snapshots = [
+        item
+        for item in history
+        if item["approval_status"] == "APPROVED"
+    ]
 
-        if len(available_tables) > 1:
-
-            return {
-                "message": (
-                    "Multiple tables have snapshot history. "
-                    "Please specify a source_table."
-                ),
-                "available_tables": sorted(available_tables)
-            }
-
-    if len(history) < 2:
+    if not approved_snapshots:
 
         return {
             "message": (
-                "At least two snapshots are required "
-                "for comparison."
+                "No approved previous snapshot found. "
+                "Approve a snapshot before comparison."
             ),
+            "latest_snapshot": latest_snapshot,
+            "snapshots": history
+        }
+
+    previous_snapshot = next(
+        (
+            item
+            for item in approved_snapshots
+            if item["snapshot_id"] != latest_snapshot["snapshot_id"]
+        ),
+        None
+    )
+
+    if previous_snapshot is None:
+
+        return {
+            "message": (
+                "At least two snapshots are required, "
+                "including one approved previous snapshot."
+            ),
+            "latest_snapshot": latest_snapshot,
             "snapshots": history
         }
 
     return {
-        "source_table": history[0]["source_table"],
-        "previous_snapshot": history[1],
-        "latest_snapshot": history[0]
+        "source_table": source_table,
+        "previous_snapshot": previous_snapshot,
+        "latest_snapshot": latest_snapshot
     }

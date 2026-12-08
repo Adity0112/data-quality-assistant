@@ -1,5 +1,6 @@
 
 from pipeline.column_mapper import map_columns
+
 from pipeline.schema_validator import (
     validate_schema as validate_mapped_schema
 )
@@ -10,17 +11,11 @@ from pipeline.mapping_approval import (
 )
 
 
-# ------------------------------------------------
+# ============================================================
 # 1. PREPARE INCOMING COLUMN METADATA
-# ------------------------------------------------
+# ============================================================
 
 def prepare_incoming_metadata(state):
-    """
-    Convert the ingestion agent's schema into the
-    metadata format expected by column_mapper.py.
-
-    No data values are converted or modified.
-    """
 
     incoming_schema = state.get("incoming_schema", [])
     incoming_data = state.get("incoming_data")
@@ -33,7 +28,10 @@ def prepare_incoming_metadata(state):
 
             column_name = column.get(
                 "original_name",
-                column.get("column_name", column.get("name"))
+                column.get(
+                    "column_name",
+                    column.get("name")
+                )
             )
 
             if column_name is None:
@@ -59,8 +57,10 @@ def prepare_incoming_metadata(state):
             "columns_metadata": columns_metadata
         }
 
-    # Fallback: build metadata directly from the DataFrame.
-    if incoming_data is not None and hasattr(incoming_data, "columns"):
+    if incoming_data is not None and hasattr(
+        incoming_data,
+        "columns"
+    ):
 
         columns_metadata = []
 
@@ -90,31 +90,24 @@ def prepare_incoming_metadata(state):
     )
 
 
-# ------------------------------------------------
+# ============================================================
 # 2. APPLY ANALYST MAPPING DECISIONS
-# ------------------------------------------------
+# ============================================================
 
 def apply_mapping_decisions(dataset_id, decisions):
-    """
-    Save analyst approvals and rejections.
-
-    Expected decision format:
-
-    {
-        "incoming_column": "customer",
-        "previous_column": "customer_name",
-        "decision": "APPROVED",
-        "analyst": "Analyst Name",
-        "confidence": 0.85
-    }
-    """
 
     results = []
 
     for decision in decisions:
 
-        incoming_column = decision.get("incoming_column")
-        previous_column = decision.get("previous_column")
+        incoming_column = decision.get(
+            "incoming_column"
+        )
+
+        previous_column = decision.get(
+            "previous_column"
+        )
+
         action = str(
             decision.get("decision", "")
         ).upper()
@@ -164,28 +157,34 @@ def apply_mapping_decisions(dataset_id, decisions):
     return results
 
 
-# ------------------------------------------------
+# ============================================================
 # 3. BUILD MAPPING REVIEW REQUEST
-# ------------------------------------------------
+# ============================================================
 
 def build_mapping_review_request(mapping_result):
-    """
-    Prepare ambiguous mapping suggestions for analyst review.
-    """
 
     review_items = []
 
-    for mapping in mapping_result.get("mappings", []):
+    for mapping in mapping_result.get(
+        "mappings",
+        []
+    ):
 
         if mapping.get("status") == "REVIEW_REQUIRED":
 
             review_items.append({
-                "incoming_column": mapping.get("incoming_column"),
+                "incoming_column": mapping.get(
+                    "incoming_column"
+                ),
                 "suggested_previous_column": mapping.get(
                     "previous_column"
                 ),
-                "confidence": mapping.get("confidence"),
-                "name_similarity": mapping.get("name_similarity"),
+                "confidence": mapping.get(
+                    "confidence"
+                ),
+                "name_similarity": mapping.get(
+                    "name_similarity"
+                ),
                 "type_compatibility": mapping.get(
                     "type_compatibility"
                 ),
@@ -198,24 +197,77 @@ def build_mapping_review_request(mapping_result):
     return review_items
 
 
-# ------------------------------------------------
-# 4. MAIN SCHEMA MAPPING AGENT
-# ------------------------------------------------
+# ============================================================
+# 4. PREPARE SCHEMA FOR STORAGE
+# ============================================================
+
+def prepare_standardized_schema(incoming_metadata):
+
+    standardized_schema = []
+
+    for item in incoming_metadata["columns_metadata"]:
+
+        standardized_schema.append({
+            "column_name": item["original_name"],
+            "data_type": item["data_type"],
+            "sample_values": item.get(
+                "sample_values",
+                []
+            )
+        })
+
+    return standardized_schema
+
+
+# ============================================================
+# 5. PREPARE SCHEMA CHANGE SUMMARY
+# ============================================================
+
+def prepare_schema_change_summary(
+    mapping_result,
+    schema_result
+):
+
+    type_changes = schema_result.get(
+        "type_changes",
+        []
+    )
+
+    renamed_columns = schema_result.get(
+        "renamed_columns",
+        []
+    )
+
+    new_columns = schema_result.get(
+        "added_columns",
+        mapping_result.get("new_columns", [])
+    )
+
+    removed_columns = schema_result.get(
+        "missing_columns",
+        mapping_result.get(
+            "missing_previous_columns",
+            []
+        )
+    )
+
+    return {
+        "new_columns": new_columns,
+        "removed_columns": removed_columns,
+        "renamed_columns": renamed_columns,
+        "type_changes": type_changes,
+        "total_new_columns": len(new_columns),
+        "total_removed_columns": len(removed_columns),
+        "total_renamed_columns": len(renamed_columns),
+        "total_type_changes": len(type_changes)
+    }
+
+
+# ============================================================
+# 6. MAIN SCHEMA MAPPING AGENT
+# ============================================================
 
 def schema_mapping_agent(state):
-    """
-    Schema Mapping Agent.
-
-    Workflow:
-        1. Read incoming schema.
-        2. Read previous approved schema.
-        3. Generate column mappings.
-        4. Apply analyst decisions if provided.
-        5. Validate schema.
-        6. Wait for analyst when mappings are ambiguous.
-
-    This agent does not automatically convert data.
-    """
 
     try:
 
@@ -226,33 +278,99 @@ def schema_mapping_agent(state):
                 "Dataset ID is required before schema mapping"
             )
 
-        # The supervisor must load this schema from the
-        # latest approved snapshot for the same dataset.
+        incoming_metadata = prepare_incoming_metadata(
+            state
+        )
+
+        incoming_schema = prepare_standardized_schema(
+            incoming_metadata
+        )
+
+        incoming_data = state.get("incoming_data")
+
+        if incoming_data is None:
+            incoming_data = state.get("standardized_data")
+
         approved_schema = state.get(
             "previous_approved_schema"
         )
 
+        # ====================================================
+        # CASE 1: FIRST SNAPSHOT
+        # ====================================================
+
         if not approved_schema:
 
-            return {
-                "mapping_approval_required": True,
-                "mapping_approval_status": "PENDING",
-                "approval_required": True,
-                "approval_type": "FIRST_SNAPSHOT_BASELINE",
-                "approval_status": "PENDING",
-                "approval_message": (
-                    "No previous approved schema was supplied. "
-                    "An analyst must approve the initial schema "
-                    "before version comparison can proceed."
+            initial_mapping_result = {
+                "dataset_id": dataset_id,
+                "status": "FIRST_SNAPSHOT",
+                "mappings": [],
+                "new_columns": [
+                    item["column_name"]
+                    for item in incoming_schema
+                ],
+                "missing_previous_columns": [],
+                "type_changes": [],
+                "total_incoming_columns": len(
+                    incoming_schema
                 ),
+                "total_previous_columns": 0
+            }
+
+            return {
+                "mapping_result": initial_mapping_result,
+
+                "normalization_result": {
+                    "status": "FIRST_SNAPSHOT",
+                    "message": (
+                        "No previous approved schema exists. "
+                        "Incoming schema is prepared as the initial baseline."
+                    )
+                },
+
+                "standardized_data": incoming_data,
+                "standardized_schema": incoming_schema,
+
+                "schema_change_detected": False,
+
+                "schema_change_summary": {
+                    "new_columns": [
+                        item["column_name"]
+                        for item in incoming_schema
+                    ],
+                    "removed_columns": [],
+                    "renamed_columns": [],
+                    "type_changes": [],
+                    "total_new_columns": len(incoming_schema),
+                    "total_removed_columns": 0,
+                    "total_renamed_columns": 0,
+                    "total_type_changes": 0
+                },
+
+                "new_dataset_schema": True,
+
+                "mapping_approval_required": False,
+                "mapping_approval_status": "NOT_REQUIRED",
+
+                "approval_required": True,
+                "approval_type": "INITIAL_SCHEMA_APPROVAL",
+                "approval_status": "PENDING",
+
+                "approval_message": (
+                    "Initial schema is prepared. "
+                    "Analyst approval is required before "
+                    "it becomes the approved baseline."
+                ),
+
                 "workflow_status": "WAITING_FOR_APPROVAL",
                 "current_agent": "SCHEMA_MAPPING_AGENT",
                 "next_agent": "HUMAN_REVIEW"
             }
 
-        incoming_metadata = prepare_incoming_metadata(state)
+        # ====================================================
+        # CASE 2: MAP EXISTING DATASET
+        # ====================================================
 
-        # STEP 1: Generate mappings against approved schema.
         mapping_result = map_columns(
             incoming_metadata=incoming_metadata,
             approved_schema=approved_schema,
@@ -260,7 +378,10 @@ def schema_mapping_agent(state):
             use_saved_mappings=True
         )
 
-        # STEP 2: Apply any decisions submitted by the analyst.
+        # ====================================================
+        # CASE 3: APPLY ANALYST DECISIONS
+        # ====================================================
+
         decisions = state.get(
             "mapping_approval_decisions",
             []
@@ -275,8 +396,7 @@ def schema_mapping_agent(state):
                 decisions
             )
 
-            # Re-run mapper so newly approved mappings
-            # are loaded from the approval registry.
+            # Re-run mapping after saving analyst decisions.
             mapping_result = map_columns(
                 incoming_metadata=incoming_metadata,
                 approved_schema=approved_schema,
@@ -284,91 +404,142 @@ def schema_mapping_agent(state):
                 use_saved_mappings=True
             )
 
-            # Keep rejected suggestions out of the review list.
-            rejected_pairs = {
-                (
-                    item["incoming_column"],
-                    item["previous_column"]
-                )
-                for item in decisions
-                if str(item.get("decision", "")).upper() == "REJECTED"
-            }
+        # ====================================================
+        # CASE 4: VALIDATE SCHEMA
+        # ====================================================
 
-            for mapping in mapping_result.get("mappings", []):
-
-                pair = (
-                    mapping.get("incoming_column"),
-                    mapping.get("previous_column")
-                )
-
-                if pair in rejected_pairs:
-                    mapping["status"] = "REJECTED"
-
-        # STEP 3: Validate schema using confirmed mappings.
         schema_result = validate_mapped_schema(
             incoming_metadata=incoming_metadata,
             approved_schema=approved_schema,
             mapping_result=mapping_result
         )
 
-        # STEP 4: Identify remaining analyst reviews.
+        if schema_result.get("status") == "FAILED":
+
+            return {
+                "mapping_result": mapping_result,
+                "normalization_result": schema_result,
+
+                "standardized_data": incoming_data,
+                "standardized_schema": incoming_schema,
+
+                "schema_change_detected": True,
+
+                "approval_required": False,
+                "approval_type": None,
+                "approval_status": "NOT_REQUIRED",
+
+                "workflow_status": "FAILED",
+                "current_agent": "SCHEMA_MAPPING_AGENT",
+                "next_agent": None,
+
+                "errors": [
+                    schema_result.get(
+                        "message",
+                        "Schema validation failed"
+                    )
+                ]
+            }
+
+        # ====================================================
+        # CASE 5: CHECK AMBIGUOUS MAPPINGS
+        # ====================================================
+
         review_items = build_mapping_review_request(
             mapping_result
         )
 
-        # Preserve original incoming data.
-        incoming_data = state.get("incoming_data")
+        # ====================================================
+        # CASE 6: PREPARE CHANGE SUMMARY
+        # ====================================================
 
-        # Build standardized schema metadata without
-        # renaming or converting the original DataFrame.
-        standardized_schema = []
+        change_summary = prepare_schema_change_summary(
+            mapping_result,
+            schema_result
+        )
 
-        for item in incoming_metadata["columns_metadata"]:
+        schema_changed = bool(
+            change_summary["new_columns"]
+            or change_summary["removed_columns"]
+            or change_summary["renamed_columns"]
+            or change_summary["type_changes"]
+        )
 
-            standardized_schema.append({
-                "column_name": item["original_name"],
-                "data_type": item["data_type"],
-                "sample_values": item["sample_values"]
-            })
+        # ====================================================
+        # CASE 7: REQUEST ANALYST REVIEW
+        # ====================================================
 
-        # STEP 5: Pause if ambiguous mappings remain.
         if review_items:
 
             return {
                 "mapping_result": mapping_result,
                 "normalization_result": schema_result,
+
                 "standardized_data": incoming_data,
-                "standardized_schema": standardized_schema,
+                "standardized_schema": incoming_schema,
+
+                "schema_change_detected": True,
+                "schema_change_summary": change_summary,
+
+                "new_columns": change_summary["new_columns"],
+                "removed_columns": change_summary["removed_columns"],
+                "renamed_columns": change_summary["renamed_columns"],
+                "type_changes": change_summary["type_changes"],
+
                 "mapping_approval_required": True,
                 "mapping_approval_status": "PENDING",
                 "mapping_review_items": review_items,
                 "mapping_decision_results": decision_results,
+
                 "approval_required": True,
                 "approval_type": "COLUMN_MAPPING",
                 "approval_status": "PENDING",
+
                 "approval_message": (
-                    "Some columns have ambiguous matches. "
-                    "Please approve or reject the suggested mappings."
+                    "Schema changes were detected. "
+                    "Ambiguous column mappings require analyst review. "
+                    "No incoming data has been converted."
                 ),
+
                 "workflow_status": "WAITING_FOR_APPROVAL",
                 "current_agent": "SCHEMA_MAPPING_AGENT",
                 "next_agent": "HUMAN_REVIEW"
             }
 
-        # STEP 6: Mapping is complete.
+        # ====================================================
+        # CASE 8: SCHEMA ACCEPTED
+        # ====================================================
+
         return {
             "mapping_result": mapping_result,
             "normalization_result": schema_result,
+
             "standardized_data": incoming_data,
-            "standardized_schema": standardized_schema,
+            "standardized_schema": incoming_schema,
+
+            "schema_change_detected": schema_changed,
+            "schema_change_summary": change_summary,
+
+            "new_columns": change_summary["new_columns"],
+            "removed_columns": change_summary["removed_columns"],
+            "renamed_columns": change_summary["renamed_columns"],
+            "type_changes": change_summary["type_changes"],
+
             "mapping_approval_required": False,
             "mapping_approval_status": "COMPLETED",
             "mapping_review_items": [],
             "mapping_decision_results": decision_results,
+
             "approval_required": False,
             "approval_type": None,
             "approval_status": "NOT_REQUIRED",
-            "approval_message": "",
+
+            "approval_message": (
+                "Incoming schema accepted. "
+                "Structural changes are recorded. "
+                "Original data and data types are preserved."
+            ),
+
             "workflow_status": "IN_PROGRESS",
             "current_agent": "SCHEMA_MAPPING_AGENT",
             "next_agent": "QUALITY_AGENT"
@@ -377,10 +548,10 @@ def schema_mapping_agent(state):
     except Exception as error:
 
         return {
-            "mapping_approval_required": False,
             "mapping_approval_status": "FAILED",
             "workflow_status": "FAILED",
             "current_agent": "SCHEMA_MAPPING_AGENT",
+            "next_agent": None,
             "errors": [
                 str(error)
             ]

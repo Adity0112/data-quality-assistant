@@ -5,16 +5,15 @@ import re
 from config.settings import (
     databricks_host,
     databricks_http_path,
-    databricks_tokken,
+    databricks_token,
     catalog_name,
-    schema_name,
-    new_data_table
+    schema_name
 )
 
 
-# ------------------------------------------------
-# 1. VALIDATE IDENTIFIERS
-# ------------------------------------------------
+# ============================================================
+# 1. VALIDATE DATABRICKS IDENTIFIERS
+# ============================================================
 
 def validate_identifier(identifier):
 
@@ -29,16 +28,16 @@ def validate_identifier(identifier):
     return identifier
 
 
-# ------------------------------------------------
+# ============================================================
 # 2. DATABRICKS CONNECTION
-# ------------------------------------------------
+# ============================================================
 
 def get_connection():
 
     if not all([
         databricks_host,
         databricks_http_path,
-        databricks_tokken
+        databricks_token
     ]):
         raise ValueError(
             "Databricks credentials are missing. "
@@ -52,36 +51,42 @@ def get_connection():
     connection = sql.connect(
         server_hostname=host,
         http_path=databricks_http_path,
-        access_token=databricks_tokken
+        access_token=databricks_token
     )
 
     return connection
 
 
-# ------------------------------------------------
+# ============================================================
 # 3. GET FULL TABLE NAME
-# ------------------------------------------------
+# ============================================================
 
 def get_full_table_name(
     table_name,
     catalog=None,
     schema=None
 ):
+    """
+    Resolve a table name using the configured catalog/schema.
 
-    # Use default catalog and schema
-    # when they are not provided
+    Examples:
+        get_full_table_name("sales_data")
+        -> `aditya`.`newfile`.`sales_data`
+
+        get_full_table_name(
+            "sales_data",
+            catalog="workspace",
+            schema="default"
+        )
+        -> `workspace`.`default`.`sales_data`
+    """
 
     catalog = catalog or catalog_name
     schema = schema or schema_name
 
-    identifiers = [
-        catalog,
-        schema,
-        table_name
-    ]
-
-    for identifier in identifiers:
-        validate_identifier(identifier)
+    validate_identifier(catalog)
+    validate_identifier(schema)
+    validate_identifier(table_name)
 
     return (
         f"`{catalog}`."
@@ -90,11 +95,17 @@ def get_full_table_name(
     )
 
 
-# ------------------------------------------------
+# ============================================================
 # 4. EXECUTE SQL QUERY
-# ------------------------------------------------
+# ============================================================
 
 def execute_query(query, parameters=None):
+    """
+    Execute a SQL query and return fetched rows.
+
+    This function does not automatically commit or perform
+    any write operation beyond what the supplied SQL requests.
+    """
 
     connection = get_connection()
 
@@ -121,9 +132,9 @@ def execute_query(query, parameters=None):
         connection.close()
 
 
-# ------------------------------------------------
+# ============================================================
 # 5. DISCOVER AVAILABLE CATALOGS
-# ------------------------------------------------
+# ============================================================
 
 def get_available_catalogs():
 
@@ -139,9 +150,9 @@ def get_available_catalogs():
     ]
 
 
-# ------------------------------------------------
+# ============================================================
 # 6. DISCOVER AVAILABLE SCHEMAS
-# ------------------------------------------------
+# ============================================================
 
 def get_available_schemas(catalog=None):
 
@@ -161,14 +172,19 @@ def get_available_schemas(catalog=None):
     ]
 
 
-# ------------------------------------------------
+# ============================================================
 # 7. DISCOVER AVAILABLE TABLES
-# ------------------------------------------------
+# ============================================================
 
 def get_available_tables(
     catalog=None,
     schema=None
 ):
+    """
+    Discover tables dynamically.
+
+    By default, discovers tables in aditya.newfile.
+    """
 
     catalog = catalog or catalog_name
     schema = schema or schema_name
@@ -186,21 +202,47 @@ def get_available_tables(
 
     for row in rows:
 
+        table_name = row[1]
+
         tables.append({
             "catalog": catalog,
             "schema": schema,
-            "table_name": row[1],
+            "table_name": table_name,
             "full_table_name": (
-                f"{catalog}.{schema}.{row[1]}"
+                f"{catalog}.{schema}.{table_name}"
             )
         })
 
     return tables
 
 
-# ------------------------------------------------
-# 8. GET TABLE SCHEMA
-# ------------------------------------------------
+# ============================================================
+# 8. CHECK WHETHER A TABLE EXISTS
+# ============================================================
+
+def table_exists(
+    table_name,
+    catalog=None,
+    schema=None
+):
+    """
+    Check whether a table exists in Databricks.
+    """
+
+    available_tables = get_available_tables(
+        catalog=catalog,
+        schema=schema
+    )
+
+    return any(
+        table["table_name"].lower() == table_name.lower()
+        for table in available_tables
+    )
+
+
+# ============================================================
+# 9. GET TABLE SCHEMA
+# ============================================================
 
 def get_table_schema(
     table_name,
@@ -241,9 +283,9 @@ def get_table_schema(
     return table_schema
 
 
-# ------------------------------------------------
-# 9. GET TABLE ROW COUNT
-# ------------------------------------------------
+# ============================================================
+# 10. GET TABLE ROW COUNT
+# ============================================================
 
 def get_table_row_count(
     table_name,
@@ -267,9 +309,9 @@ def get_table_row_count(
     return result[0][0]
 
 
-# ------------------------------------------------
-# 10. GET TABLE PREVIEW
-# ------------------------------------------------
+# ============================================================
+# 11. GET TABLE PREVIEW
+# ============================================================
 
 def get_table_preview(
     table_name,
@@ -327,9 +369,9 @@ def get_table_preview(
         connection.close()
 
 
-# ------------------------------------------------
-# 11. GET COMPLETE TABLE PROFILE
-# ------------------------------------------------
+# ============================================================
+# 12. GET COMPLETE TABLE PROFILE
+# ============================================================
 
 def get_table_profile(
     table_name,
@@ -371,12 +413,43 @@ def get_table_profile(
     }
 
 
-# ------------------------------------------------
-# 12. GET CURRENT DATASET INFORMATION
-# ------------------------------------------------
+# ============================================================
+# 13. GET DATASET INFORMATION
+# ============================================================
 
-def get_dataset_version():
+def get_dataset_info(
+    table_name,
+    catalog=None,
+    schema=None
+):
+    """
+    Get information about any dynamically selected dataset.
+    """
+
+    if not table_exists(
+        table_name,
+        catalog,
+        schema
+    ):
+        raise ValueError(
+            f"Dataset table '{table_name}' does not exist."
+        )
+
+    return get_table_profile(
+        table_name,
+        catalog,
+        schema
+    )
+
+
+# ============================================================
+# 14. GET CURRENT DATABASE LOCATION
+# ============================================================
+
+def get_database_location():
 
     return {
-        "current_dataset": new_data_table
+        "catalog": catalog_name,
+        "schema": schema_name,
+        "namespace": f"{catalog_name}.{schema_name}"
     }

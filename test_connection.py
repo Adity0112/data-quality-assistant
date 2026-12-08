@@ -1473,17 +1473,512 @@ from agent.graph import graph
 
 
 
-from pipeline.issue_manager import create_issue_table
 
+# from agent.graph import run_workflow
+
+
+# # ============================================================
+# # INITIAL WORKFLOW STATE
+# # ============================================================
+
+# initial_state = {
+#     # Input source
+#     "source_type": "DATABRICKS_TABLE",
+#     "source_name": "aa_dataset_tickets_multi_lang_5_2_50_version",
+
+#     # Databricks table details
+#     "catalog": "workspace",
+#     "schema_name": "default",
+#     "table_name": "aa_dataset_tickets_multi_lang_5_2_50_version",
+
+#     # Ingestion settings
+#     "batch_size": 1000,
+#     "max_rows": 1000,
+
+#     # Start the workflow from the ingestion agent
+#     "next_agent": "INGESTION_AGENT",
+#     "current_agent": "SUPERVISOR",
+#     "workflow_status": "STARTED",
+
+#     # Initial workflow collections
+#     "messages": [],
+#     "errors": [],
+#     "findings": [],
+#     "approval_requests": [],
+#     "investigation_history": [],
+#     "previous_findings": [],
+#     "analyst_feedback": [],
+
+#     # Approval safeguards
+#     "approval_required": False,
+#     "approval_status": "NOT_REQUIRED",
+#     "issue_insertion_approved": False,
+#     "approved_by": None,
+# }
+
+
+# # ============================================================
+# # RUN COMPLETE MULTI-AGENT WORKFLOW
+# # ============================================================
+
+# print("\n" + "=" * 60)
+# print("NEXUS DATA QUALITY - MULTI-AGENT WORKFLOW TEST")
+# print("=" * 60)
+
+# print("\nInput table:")
+# print("workspace.default.aa_dataset_tickets_multi_lang_5_2_50_version")
+
+# print("\nStarting workflow...\n")
+
+# try:
+#     final_state = run_workflow(initial_state)
+
+#     print("\n" + "=" * 60)
+#     print("WORKFLOW EXECUTION SUMMARY")
+#     print("=" * 60)
+
+#     fields_to_display = [
+#         "workflow_status",
+#         "current_agent",
+#         "next_agent",
+#         "ingestion_status",
+#         "dataset_identification_status",
+#         "dataset_id",
+#         "dataset_name",
+#         "mapping_approval_status",
+#         "snapshot_status",
+#         "validation_status",
+#         "comparison_status",
+#         "impact_status",
+#         "report_status",
+#         "issue_insertion_status",
+#     ]
+
+#     for field in fields_to_display:
+#         print(f"{field}: {final_state.get(field, 'NOT SET')}")
+
+#     print("\nTotal rows:", final_state.get("total_rows", "NOT SET"))
+#     print("Total columns:", final_state.get("total_columns", "NOT SET"))
+
+#     print("\nFindings:")
+#     for finding in final_state.get("findings", []):
+#         if hasattr(finding, "model_dump"):
+#             print(finding.model_dump())
+#         else:
+#             print(finding)
+
+#     print("\nAffected reports:")
+#     for report in final_state.get("affected_reports", []):
+#         print(report)
+
+#     print("\nErrors:")
+#     for error in final_state.get("errors", []):
+#         print(error)
+
+#     print("\nApproval requests:")
+#     for request in final_state.get("approval_requests", []):
+#         if hasattr(request, "model_dump"):
+#             print(request.model_dump())
+#         else:
+#             print(request)
+
+#     print("\n" + "=" * 60)
+#     print("WORKFLOW TEST FINISHED")
+#     print("=" * 60)
+
+# except Exception as error:
+#     print("\nWORKFLOW EXECUTION FAILED")
+#     print("Error:", str(error))
+#     raise
+
+
+
+# import traceback
+
+# from config.settings import (
+#     databricks_host,
+#     databricks_http_path,
+#     databricks_tokken,
+# )
+
+# from pipeline.ingestion import get_connection
+
+
+# def main():
+#     print("=" * 60)
+#     print("DATABRICKS CONNECTION DIAGNOSTIC")
+#     print("=" * 60)
+
+#     print("\n1. Configuration check")
+
+#     print("Hostname configured:", bool(databricks_host))
+#     print("HTTP path configured:", bool(databricks_http_path))
+#     print("Token configured:", bool(databricks_tokken))
+
+#     if databricks_host:
+#         print("Hostname:", databricks_host)
+
+#     if databricks_http_path:
+#         print("HTTP path:", databricks_http_path)
+
+#     print("\n2. Connecting to Databricks...")
+
+#     connection = None
+#     cursor = None
+
+#     try:
+#         connection = get_connection()
+#         print("Connection object created successfully.")
+
+#         print("\n3. Testing SQL execution...")
+
+#         cursor = connection.cursor()
+#         cursor.execute("SELECT 1 AS test_value")
+
+#         result = cursor.fetchall()
+
+#         print("SQL execution successful.")
+#         print("Query result:", result)
+
+#         print("\nDATABRICKS CONNECTION TEST: PASSED")
+
+#     except Exception as error:
+#         print("\nDATABRICKS CONNECTION TEST: FAILED")
+#         print("Error:", repr(error))
+#         print("\nFull traceback:")
+#         traceback.print_exc()
+
+#     finally:
+#         if cursor is not None:
+#             cursor.close()
+
+#         if connection is not None:
+#             connection.close()
+
+
+# if __name__ == "__main__":
+
+#     main()
+
+
+
+
+import json
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from agent.ingestion_agent import ingestion_agent
+from agent.dataset_agent import dataset_agent
+from agent.schema_mapping_agent import schema_mapping_agent
+from agent.quality_agent import quality_agent
+from agent.comparison_agent import comparison_agent
+from agent.impact_agent import impact_agent
+from agent.report_agent import report_agent
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+SOURCE_TYPE = "DATABRICKS_TABLE"
+
+SOURCE_TABLE = "aa_dataset_tickets_multi_lang_5_2_50_version"
+
+# Your copied table is in aditya.newfile
+CATALOG = "aditya"
+SCHEMA = "newfile"
+
+REPORT_FOLDER = Path("reports")
+
+
+# ============================================================
+# INITIAL WORKFLOW STATE
+# ============================================================
+
+def create_initial_state():
+
+    return {
+        "source_type": SOURCE_TYPE,
+        "source_name": SOURCE_TABLE,
+        "table_name": SOURCE_TABLE,
+        "catalog": CATALOG,
+        "schema_name": SCHEMA,
+
+        "next_agent": "INGESTION_AGENT",
+        "current_agent": None,
+
+        "workflow_status": "STARTED",
+        "errors": [],
+
+        "findings": [],
+        "impact_results": [],
+        "affected_reports": [],
+
+        "report_dependencies": [],
+        "issue_records": [],
+
+        "approval_required": False,
+        "issue_insertion_approved": False,
+    }
+
+
+# ============================================================
+# RUN ONE AGENT
+# ============================================================
+
+def run_agent(agent_name, agent_function, state):
+
+    print("\n" + "=" * 65)
+    print(f"RUNNING: {agent_name}")
+    print("=" * 65)
+
+    try:
+
+        result = agent_function(state)
+
+        if isinstance(result, dict):
+            state.update(result)
+
+        elif result is not None:
+            print("Agent returned:", result)
+
+        print(f"\n{agent_name} EXECUTION COMPLETED")
+
+        print("Workflow status:", state.get("workflow_status"))
+        print("Next agent:", state.get("next_agent"))
+
+        if state.get("errors"):
+            print("Current errors:", state["errors"])
+
+        return state, True
+
+    except Exception as error:
+
+        error_message = f"{agent_name}: {str(error)}"
+
+        print(f"\n{agent_name} FAILED")
+        print(error_message)
+
+        state.setdefault("errors", []).append(error_message)
+
+        traceback.print_exc()
+
+        return state, False
+
+
+# ============================================================
+# SAVE REPORT
+# ============================================================
+
+def save_report(state):
+
+    REPORT_FOLDER.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    report_path = REPORT_FOLDER / f"data_quality_report_{timestamp}.md"
+
+    report_result = state.get("report_result", {})
+
+    markdown_report = None
+
+    if isinstance(report_result, dict):
+
+        markdown_report = (
+            report_result.get("markdown_report")
+            or report_result.get("report")
+            or report_result.get("content")
+        )
+
+    elif isinstance(report_result, str):
+
+        markdown_report = report_result
+
+    if not markdown_report:
+
+        markdown_report = f"""# Data Quality Workflow Report
+
+**Dataset:** {SOURCE_TABLE}
+
+**Execution time:** {datetime.now().isoformat()}
+
+**Workflow status:** {state.get("workflow_status")}
+
+## Workflow State
+
+```json
+{json.dumps(state, indent=2, default=str)}
+```
+"""
+
+    report_path.write_text(
+        str(markdown_report),
+        encoding="utf-8"
+    )
+
+    print("\nREPORT SAVED SUCCESSFULLY")
+    print("Report location:", report_path.resolve())
+
+    return report_path
+
+
+# ============================================================
+# MAIN MULTI-AGENT WORKFLOW
+# ============================================================
+
+def main():
+
+    print("\n" + "#" * 65)
+    print("       DATA QUALITY MULTI-AGENT TESTING")
+    print("#" * 65)
+
+    print("\nDataset:", SOURCE_TABLE)
+    print("Databricks location:", f"{CATALOG}.{SCHEMA}")
+
+    state = create_initial_state()
+
+    # --------------------------------------------------------
+    # 1. INGESTION AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "INGESTION AGENT",
+        ingestion_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because ingestion failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 2. DATASET IDENTIFICATION AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "DATASET AGENT",
+        dataset_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because dataset identification failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 3. SCHEMA MAPPING AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "SCHEMA MAPPING AGENT",
+        schema_mapping_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because schema mapping failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 4. QUALITY AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "QUALITY AGENT",
+        quality_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because quality validation failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 5. COMPARISON AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "COMPARISON AGENT",
+        comparison_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because comparison failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 6. IMPACT ANALYSIS AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "IMPACT AGENT",
+        impact_agent,
+        state
+    )
+
+    if not success:
+        print("\nStopping workflow because impact analysis failed.")
+        save_report(state)
+        return state
+
+    # --------------------------------------------------------
+    # 7. REPORT AGENT
+    # --------------------------------------------------------
+
+    state, success = run_agent(
+        "REPORT AGENT",
+        report_agent,
+        state
+    )
+
+    if not success:
+        print("\nReport agent failed.")
+    else:
+        print("\nAll seven agents executed successfully.")
+
+    # --------------------------------------------------------
+    # SAVE FINAL REPORT
+    # --------------------------------------------------------
+
+    report_path = save_report(state)
+
+    # --------------------------------------------------------
+    # FINAL SUMMARY
+    # --------------------------------------------------------
+
+    print("\n" + "#" * 65)
+    print("              FINAL WORKFLOW SUMMARY")
+    print("#" * 65)
+
+    print("Dataset:", SOURCE_TABLE)
+    print("Workflow status:", state.get("workflow_status"))
+    print("Ingestion status:", state.get("ingestion_status"))
+    print("Report status:", state.get("report_status"))
+    print("Total findings:", len(state.get("findings", [])))
+    print("Affected reports:", len(state.get("affected_reports", [])))
+    print("Errors:", len(state.get("errors", [])))
+    print("Report:", report_path.resolve())
+
+    if state.get("errors"):
+        print("\nWORKFLOW ERRORS:")
+        for error in state["errors"]:
+            print("-", error)
+
+    print("\nTEST EXECUTION FINISHED")
+
+    return state
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
-
-    print("Creating Data Quality Issue Table...")
-
-    result = create_issue_table()
-
-    print("\n========== ISSUE TABLE RESULT ==========")
-
-    print("Status:", result["status"])
-    print("Table:", result["table_name"])
-    print("Message:", result["message"])
+    final_state = main()

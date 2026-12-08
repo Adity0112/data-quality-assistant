@@ -10,13 +10,8 @@ from pipeline.dataset_registry import (
     get_all_datasets
 )
 
-from pipeline.data_standardizer import (
-    standardize_dataset
-)
-
-from pipeline.data_profiler import (
-    profile_dataset
-)
+from pipeline.data_standardizer import standardize_dataset
+from pipeline.data_profiler import profile_dataset
 
 from agent.state import (
     WorkflowState,
@@ -46,7 +41,6 @@ def prepare_dataset_information(df, source_name):
             "Incoming dataset contains no rows."
         )
 
-    # Standardize dataset
     standardization_result = standardize_dataset(
         df=df,
         file_name=source_name
@@ -54,7 +48,6 @@ def prepare_dataset_information(df, source_name):
 
     standardized_df = standardization_result["data"]
 
-    # Generate dataset profile
     profile_result = profile_dataset(
         standardized_df,
         file_name=source_name
@@ -74,9 +67,6 @@ def prepare_dataset_information(df, source_name):
 def get_dataset_candidates():
     """
     Retrieve all registered logical datasets.
-
-    These are presented to the analyst when an incoming
-    source cannot be matched automatically.
     """
 
     registered_datasets = get_all_datasets()
@@ -106,15 +96,9 @@ def get_dataset_candidates():
 # 3. IDENTIFY DATASET USING EXACT SOURCE
 # ============================================================
 
-def identify_dataset_by_source(
-    source_type,
-    source_name
-):
+def identify_dataset_by_source(source_type, source_name):
     """
     Identify a dataset using its exact registered source.
-
-    This is a safe match because it uses the existing
-    registry's source identification mechanism.
     """
 
     dataset = get_dataset_by_source(
@@ -173,27 +157,39 @@ def register_new_dataset_after_approval(
     explicit analyst approval.
     """
 
-    if not dataset_name:
+    if not dataset_name or not dataset_name.strip():
         raise ValueError(
             "Dataset name is required for registration."
         )
 
     result = register_dataset(
-        dataset_name=dataset_name,
+        dataset_name=dataset_name.strip(),
         source_type=source_type,
         source_name=source_name,
         description=description
     )
 
-    if result["status"] not in [
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            "Unexpected response from dataset registry."
+        )
+
+    if result.get("status") not in [
         "SUCCESS",
         "ALREADY_REGISTERED"
     ]:
         raise RuntimeError(
-            "Dataset registration failed."
+            f"Dataset registration failed: {result}"
         )
 
-    return result["dataset"]
+    dataset = result.get("dataset")
+
+    if not dataset:
+        raise RuntimeError(
+            "Registration response does not contain dataset details."
+        )
+
+    return dataset
 
 
 # ============================================================
@@ -218,9 +214,7 @@ def request_dataset_confirmation(
         for candidate in candidates
     ]
 
-    options.append(
-        "REGISTER_NEW_DATASET"
-    )
+    options.append("REGISTER_NEW_DATASET")
 
     approval_request = ApprovalRequest(
         required=True,
@@ -259,14 +253,13 @@ def dataset_agent(state: WorkflowState) -> dict:
 
     Responsibilities:
 
-    1. Read incoming data from workflow state.
+    1. Read incoming data.
     2. Standardize and profile the dataset.
     3. Identify exact registered sources.
     4. Validate analyst selections.
     5. Register new datasets only after approval.
     6. Request analyst confirmation when identification
        is ambiguous.
-
     """
 
     try:
@@ -311,19 +304,122 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         standardized_df = preparation["data"]
 
-        normalization_result = (
-            preparation["normalization_result"]
-        )
+        normalization_result = preparation[
+            "normalization_result"
+        ]
 
         profile_result = preparation["profile_result"]
 
         # ----------------------------------------------------
-        # C. CHECK EXPLICIT ANALYST SELECTION
+        # C. READ APPROVAL INFORMATION
+        # ----------------------------------------------------
+
+        approval_type = state.get("approval_type")
+
+        approval_status = state.get("approval_status")
+
+        selected_option = state.get("selected_option")
+
+        # ----------------------------------------------------
+        # D. CHECK NEW DATASET REGISTRATION APPROVAL
+        # ----------------------------------------------------
+
+        is_new_dataset = state.get(
+            "is_new_dataset",
+            False
+        )
+
+        if (
+            approval_type == "DATASET_IDENTIFICATION"
+            and approval_status == "APPROVED"
+            and (
+                selected_option == "REGISTER_NEW_DATASET"
+                or is_new_dataset is True
+            )
+        ):
+
+            dataset_name = state.get("dataset_name")
+
+            description = state.get("dataset_description")
+
+            # Check again before registering.
+            # This prevents unnecessary duplicate registration
+            # if the same source was registered in the meantime.
+
+            existing = identify_dataset_by_source(
+                source_type=source_type,
+                source_name=source_name
+            )
+
+            if existing["status"] == "IDENTIFIED":
+
+                dataset = existing["dataset"]
+
+                return {
+                    "dataset_id": dataset["dataset_id"],
+                    "dataset_name": dataset["dataset_name"],
+                    "dataset_identification_status": "IDENTIFIED",
+                    "is_new_dataset": False,
+                    "standardized_data": standardized_df,
+                    "normalization_result": normalization_result,
+                    "profile_result": profile_result,
+                    "dataset_candidates": [],
+                    "approval_required": False,
+                    "approval_type": None,
+                    "approval_status": "NOT_REQUIRED",
+                    "approval_message": "",
+                    "approval_requests": [],
+                    "current_agent": "DATASET_AGENT",
+                    "next_agent": "SCHEMA_MAPPING_AGENT",
+                    "workflow_status": "IN_PROGRESS",
+                    "errors": state.get("errors", [])
+                }
+
+            dataset = register_new_dataset_after_approval(
+                dataset_name=dataset_name,
+                source_type=source_type,
+                source_name=source_name,
+                description=description
+            )
+
+            return {
+                "dataset_id": dataset["dataset_id"],
+                "dataset_name": dataset["dataset_name"],
+                "dataset_identification_status": "IDENTIFIED",
+                "is_new_dataset": True,
+                "standardized_data": standardized_df,
+                "normalization_result": normalization_result,
+                "profile_result": profile_result,
+                "dataset_candidates": [],
+                "approval_required": False,
+                "approval_type": None,
+                "approval_status": "NOT_REQUIRED",
+                "approval_message": "",
+                "approval_requests": [],
+                "current_agent": "DATASET_AGENT",
+                "next_agent": "SCHEMA_MAPPING_AGENT",
+                "workflow_status": "IN_PROGRESS",
+                "errors": state.get("errors", [])
+            }
+
+        # ----------------------------------------------------
+        # E. CHECK EXISTING DATASET SELECTION
         # ----------------------------------------------------
 
         selected_dataset_id = state.get("dataset_id")
 
         if selected_dataset_id:
+
+            # A selection made during a pending approval
+            # must not be accepted without approval.
+
+            if (
+                approval_type == "DATASET_IDENTIFICATION"
+                and approval_status != "APPROVED"
+            ):
+                raise ValueError(
+                    "Dataset selection requires analyst approval."
+                )
 
             selected_dataset = identify_dataset_by_selection(
                 selected_dataset_id
@@ -332,40 +428,25 @@ def dataset_agent(state: WorkflowState) -> dict:
             return {
                 "dataset_id": selected_dataset["dataset_id"],
                 "dataset_name": selected_dataset["dataset_name"],
-
                 "dataset_identification_status": "IDENTIFIED",
-
                 "is_new_dataset": False,
-
                 "standardized_data": standardized_df,
-
                 "normalization_result": normalization_result,
-
                 "profile_result": profile_result,
-
                 "dataset_candidates": [],
-
                 "approval_required": False,
-
                 "approval_type": None,
-
                 "approval_status": "NOT_REQUIRED",
-
                 "approval_message": "",
-
                 "approval_requests": [],
-
                 "current_agent": "DATASET_AGENT",
-
                 "next_agent": "SCHEMA_MAPPING_AGENT",
-
                 "workflow_status": "IN_PROGRESS",
-
                 "errors": state.get("errors", [])
             }
 
         # ----------------------------------------------------
-        # D. CHECK EXACT REGISTERED SOURCE
+        # F. CHECK EXACT REGISTERED SOURCE
         # ----------------------------------------------------
 
         identification = identify_dataset_by_source(
@@ -379,105 +460,49 @@ def dataset_agent(state: WorkflowState) -> dict:
 
             return {
                 "dataset_id": dataset["dataset_id"],
-
                 "dataset_name": dataset["dataset_name"],
-
                 "dataset_identification_status": "IDENTIFIED",
-
                 "is_new_dataset": False,
-
                 "standardized_data": standardized_df,
-
                 "normalization_result": normalization_result,
-
                 "profile_result": profile_result,
-
                 "dataset_candidates": [],
-
                 "approval_required": False,
-
                 "approval_type": None,
-
                 "approval_status": "NOT_REQUIRED",
-
                 "approval_message": "",
-
                 "approval_requests": [],
-
                 "current_agent": "DATASET_AGENT",
-
                 "next_agent": "SCHEMA_MAPPING_AGENT",
-
                 "workflow_status": "IN_PROGRESS",
-
                 "errors": state.get("errors", [])
             }
 
         # ----------------------------------------------------
-        # E. CHECK NEW DATASET APPROVAL
+        # G. HANDLE PENDING OR REJECTED APPROVAL
         # ----------------------------------------------------
-
-        approval_type = state.get("approval_type")
-
-        approval_status = state.get("approval_status")
-
-        is_new_dataset = state.get("is_new_dataset", False)
 
         if (
-            approval_type == "NEW_DATASET_REGISTRATION"
-            and approval_status == "APPROVED"
-            and is_new_dataset is True
+            approval_type == "DATASET_IDENTIFICATION"
+            and approval_status == "REJECTED"
         ):
 
-            dataset_name = state.get("dataset_name")
-
-            description = state.get("dataset_description")
-
-            dataset = register_new_dataset_after_approval(
-                dataset_name=dataset_name,
-                source_type=source_type,
-                source_name=source_name,
-                description=description
-            )
-
             return {
-                "dataset_id": dataset["dataset_id"],
-
-                "dataset_name": dataset["dataset_name"],
-
-                "dataset_identification_status": "IDENTIFIED",
-
-                "is_new_dataset": True,
-
-                "standardized_data": standardized_df,
-
-                "normalization_result": normalization_result,
-
-                "profile_result": profile_result,
-
-                "dataset_candidates": [],
-
+                "dataset_identification_status": "REJECTED",
                 "approval_required": False,
-
-                "approval_type": None,
-
-                "approval_status": "NOT_REQUIRED",
-
-                "approval_message": "",
-
-                "approval_requests": [],
-
+                "approval_type": "DATASET_IDENTIFICATION",
+                "approval_status": "REJECTED",
+                "approval_message": (
+                    "Analyst rejected dataset identification."
+                ),
                 "current_agent": "DATASET_AGENT",
-
-                "next_agent": "SCHEMA_MAPPING_AGENT",
-
-                "workflow_status": "IN_PROGRESS",
-
+                "next_agent": "",
+                "workflow_status": "FAILED",
                 "errors": state.get("errors", [])
             }
 
         # ----------------------------------------------------
-        # F. REQUEST ANALYST CONFIRMATION
+        # H. REQUEST ANALYST CONFIRMATION
         # ----------------------------------------------------
 
         candidates = get_dataset_candidates()
@@ -490,13 +515,9 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         return {
             **review_result,
-
             "standardized_data": standardized_df,
-
             "normalization_result": normalization_result,
-
             "profile_result": profile_result,
-
             "errors": state.get("errors", [])
         }
 
@@ -510,14 +531,9 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         return {
             "dataset_identification_status": "FAILED",
-
             "approval_required": False,
-
             "current_agent": "DATASET_AGENT",
-
             "next_agent": "",
-
             "workflow_status": "FAILED",
-
             "errors": errors
         }

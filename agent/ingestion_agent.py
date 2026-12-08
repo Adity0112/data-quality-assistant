@@ -79,20 +79,55 @@ def ingest_file(file_path):
 
 
 # ============================================================
-# 3. READ COMPLETE DATABRICKS TABLE
+# 3. READ DATABRICKS TABLE USING BATCH PROCESSING
 # ============================================================
 
 def ingest_databricks_table(
     table_name,
     catalog=None,
-    schema=None
+    schema=None,
+    batch_size=5000,
+    max_rows=None
 ):
     """
-    Read the complete Databricks table into a Pandas DataFrame.
+    Read a Databricks table in batches.
 
-    Uses the existing Databricks connection and identifier
-    validation from pipeline.ingestion.
+    Parameters:
+        table_name: Databricks table name.
+        catalog: Databricks catalog name.
+        schema: Databricks schema name.
+        batch_size: Number of rows fetched per batch.
+        max_rows: Maximum rows to fetch.
+                  None means fetch the complete table.
+
+    Note:
+        Batching reduces the size of each fetch operation.
+        The final DataFrame still contains all fetched rows.
     """
+
+    # --------------------------------------------------------
+    # VALIDATE INPUT PARAMETERS
+    # --------------------------------------------------------
+
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(
+            "batch_size must be a positive integer."
+        )
+
+    if max_rows is not None:
+
+        if (
+            not isinstance(max_rows, int)
+            or isinstance(max_rows, bool)
+            or max_rows <= 0
+        ):
+            raise ValueError(
+                "max_rows must be a positive integer or None."
+            )
+
+    # --------------------------------------------------------
+    # GET FULL TABLE NAME
+    # --------------------------------------------------------
 
     full_table_name = get_full_table_name(
         table_name=table_name,
@@ -102,21 +137,38 @@ def ingest_databricks_table(
 
     connection = get_connection()
 
+    batches = []
+    columns = []
+
+    total_fetched = 0
+
     try:
 
         cursor = connection.cursor()
 
         try:
 
+            # ------------------------------------------------
+            # BUILD SQL QUERY
+            # ------------------------------------------------
+
             query = f"""
                 SELECT *
                 FROM {full_table_name}
             """
 
+            if max_rows is not None:
+
+                query += f" LIMIT {max_rows}"
+
             cursor.execute(query)
 
-            # Extract column names
+            # ------------------------------------------------
+            # EXTRACT COLUMN NAMES
+            # ------------------------------------------------
+
             if cursor.description is None:
+
                 raise ValueError(
                     "Databricks query did not return columns."
                 )
@@ -126,25 +178,66 @@ def ingest_databricks_table(
                 for description in cursor.description
             ]
 
-            # Fetch complete table
-            rows = cursor.fetchall()
+            # ------------------------------------------------
+            # FETCH DATA IN BATCHES
+            # ------------------------------------------------
 
-            # Create DataFrame
-            df = pd.DataFrame(
-                rows,
-                columns=columns
-            )
+            while True:
+
+                rows = cursor.fetchmany(batch_size)
+
+                if not rows:
+                    break
+
+                batch_df = pd.DataFrame(
+                    rows,
+                    columns=columns
+                )
+
+                batches.append(batch_df)
+
+                total_fetched += len(rows)
+
+                print(
+                    f"[INGESTION] "
+                    f"Batch fetched: {len(rows)} rows | "
+                    f"Total fetched: {total_fetched}"
+                )
 
         finally:
+
             cursor.close()
 
     finally:
+
         connection.close()
 
+    # --------------------------------------------------------
+    # COMBINE BATCHES INTO DATAFRAME
+    # --------------------------------------------------------
+
+    if batches:
+
+        df = pd.concat(
+            batches,
+            ignore_index=True
+        )
+
+    else:
+
+        df = pd.DataFrame(
+            columns=columns
+        )
+
     if len(df.columns) == 0:
+
         raise ValueError(
             "Databricks table contains no columns."
         )
+
+    # --------------------------------------------------------
+    # GET ORIGINAL DATABRICKS SCHEMA
+    # --------------------------------------------------------
 
     table_schema = get_table_schema(
         table_name=table_name,
@@ -152,32 +245,55 @@ def ingest_databricks_table(
         schema=schema
     )
 
-    # Preserve Databricks schema information
+    # --------------------------------------------------------
+    # GENERATE DATAFRAME SCHEMA
+    # --------------------------------------------------------
+
     schema_metadata = generate_schema(df)
 
+    # Preserve original Databricks data types
     databricks_types = {
         item["column_name"]: item["data_type"]
         for item in table_schema
     }
 
     for column in schema_metadata:
+
         column_name = column["column_name"]
 
         if column_name in databricks_types:
+
             column["databricks_data_type"] = (
                 databricks_types[column_name]
             )
 
+    # --------------------------------------------------------
+    # RETURN INGESTION RESULT
+    # --------------------------------------------------------
+
     return {
         "data": df,
+
         "source_type": "DATABRICKS_TABLE",
+
         "source_name": full_table_name,
+
         "catalog": catalog,
+
         "schema_name": schema,
+
         "table_name": table_name,
+
         "total_rows": len(df),
+
         "total_columns": len(df.columns),
+
         "schema": schema_metadata,
+
+        "batch_size": batch_size,
+
+        "max_rows": max_rows,
+
         "status": "SUCCESS"
     }
 
@@ -197,9 +313,15 @@ def ingestion_agent(state: WorkflowState) -> dict:
     Returns updated LangGraph workflow state.
     """
 
+    print("\n========================================")
+    print("INGESTION AGENT STARTED")
+    print("========================================")
+
     try:
 
         source_type = state.get("source_type")
+
+        print(f"[INGESTION] Source type: {source_type}")
 
         # ----------------------------------------------------
         # FILE UPLOAD
@@ -213,9 +335,14 @@ def ingestion_agent(state: WorkflowState) -> dict:
             )
 
             if not file_path:
+
                 raise ValueError(
                     "File path was not provided."
                 )
+
+            print(
+                f"[INGESTION] Reading file: {file_path}"
+            )
 
             result = ingest_file(file_path)
 
@@ -228,14 +355,25 @@ def ingestion_agent(state: WorkflowState) -> dict:
             table_name = state.get("table_name")
 
             if not table_name:
+
                 raise ValueError(
                     "Databricks table name was not provided."
                 )
 
+            print(
+                f"[INGESTION] Reading Databricks table: "
+                f"{table_name}"
+            )
+
             result = ingest_databricks_table(
                 table_name=table_name,
                 catalog=state.get("catalog"),
-                schema=state.get("schema_name")
+                schema=state.get("schema_name"),
+                batch_size=state.get(
+                    "batch_size",
+                    5000
+                ),
+                max_rows=state.get("max_rows")
             )
 
         # ----------------------------------------------------
@@ -250,14 +388,44 @@ def ingestion_agent(state: WorkflowState) -> dict:
             )
 
         # ----------------------------------------------------
+        # DISPLAY INGESTION SUMMARY
+        # ----------------------------------------------------
+
+        print("\n[INGESTION] INGESTION SUMMARY")
+
+        print(
+            f"Source: {result['source_name']}"
+        )
+
+        print(
+            f"Rows: {result['total_rows']}"
+        )
+
+        print(
+            f"Columns: {result['total_columns']}"
+        )
+
+        print(
+            f"Status: {result['status']}"
+        )
+
+        # ----------------------------------------------------
         # UPDATE WORKFLOW STATE
         # ----------------------------------------------------
 
+        print(
+            "\n[INGESTION] Passing control to DATASET_AGENT"
+        )
+
         return {
+
             "source_type": result["source_type"],
+
             "source_name": result["source_name"],
 
             "file_path": result.get("file_path"),
+
+            "file_format": result.get("file_format"),
 
             "catalog": result.get("catalog"),
 
@@ -282,6 +450,7 @@ def ingestion_agent(state: WorkflowState) -> dict:
             "workflow_status": "IN_PROGRESS",
 
             "errors": state.get("errors", [])
+
         }
 
     except Exception as error:
@@ -292,7 +461,12 @@ def ingestion_agent(state: WorkflowState) -> dict:
             f"Ingestion Agent Error: {str(error)}"
         )
 
+        print(
+            f"\n[INGESTION ERROR] {str(error)}"
+        )
+
         return {
+
             "ingestion_status": "FAILED",
 
             "current_agent": "INGESTION_AGENT",
@@ -302,4 +476,5 @@ def ingestion_agent(state: WorkflowState) -> dict:
             "workflow_status": "FAILED",
 
             "errors": errors
+
         }
