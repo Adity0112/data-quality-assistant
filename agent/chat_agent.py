@@ -17,8 +17,8 @@ from agent.tools import tools
 
 MAX_TOOL_ROUNDS = 5
 
-# SQL execution is temporarily excluded until its
-# read-only restrictions have been verified.
+# Keep SQL execution excluded until its use in chat
+# is separately verified.
 CHAT_TOOLS = [
     tool for tool in tools
     if tool.name != "execute_sql_tool"
@@ -31,36 +31,136 @@ TOOL_MAP = {
 
 
 # ============================================================
-# 2. BUILD WORKFLOW CONTEXT
+# 2. EXISTING AGENT ARCHITECTURE
+# ============================================================
+
+AGENT_DESCRIPTIONS = {
+    "INGESTION_AGENT": (
+        "Reads the incoming Databricks table or source data, "
+        "and prepares schema and ingestion information."
+    ),
+
+    "DATASET_AGENT": (
+        "Identifies whether incoming data belongs to an "
+        "existing registered dataset or a new dataset. "
+        "Handles dataset registration after analyst approval."
+    ),
+
+    "SCHEMA_MAPPING_AGENT": (
+        "Maps incoming columns to the previous approved schema, "
+        "checks schema compatibility, and handles normalization "
+        "and mapping approval."
+    ),
+
+    "QUALITY_AGENT": (
+        "Runs data-quality checks, including null values, "
+        "duplicates, schema issues, and datatype validation."
+    ),
+
+    "COMPARISON_AGENT": (
+        "Compares the current snapshot with the previous "
+        "approved snapshot and analyzes record-level changes."
+    ),
+
+    "IMPACT_AGENT": (
+        "Analyzes downstream report dependencies and identifies "
+        "reports affected by data changes."
+    ),
+
+    "REPORT_AGENT": (
+        "Prepares the final data-quality findings and report."
+    ),
+
+    "ISSUE_AGENT": (
+        "Handles issue records and insertion only after "
+        "explicit analyst approval."
+    )
+}
+
+
+WORKFLOW_SEQUENCE = [
+    "INGESTION_AGENT",
+    "DATASET_AGENT",
+    "SCHEMA_MAPPING_AGENT",
+    "QUALITY_AGENT",
+    "COMPARISON_AGENT",
+    "IMPACT_AGENT",
+    "REPORT_AGENT",
+    "ISSUE_AGENT"
+]
+
+
+# ============================================================
+# 3. EXTRACT ACTIVE DATASET AND SNAPSHOTS
+# ============================================================
+
+def get_active_context(state):
+
+    table_name = (
+        state.get("table_name")
+        or state.get("source_table")
+        or state.get("source_name")
+    )
+
+    current_snapshot_id = (
+        state.get("current_snapshot_id")
+    )
+
+    previous_snapshot_id = (
+        state.get("previous_approved_snapshot_id")
+        or state.get("previous_snapshot_id")
+    )
+
+    return {
+        "table_name": table_name,
+        "current_snapshot_id": current_snapshot_id,
+        "previous_snapshot_id": previous_snapshot_id
+    }
+
+
+# ============================================================
+# 4. BUILD WORKFLOW CONTEXT
 # ============================================================
 
 def build_workflow_context(state):
-    """
-    Give the LLM useful workflow information without
-    passing large datasets or DataFrames into its prompt.
-    """
 
     relevant_fields = [
+        "source_type",
         "source_name",
         "source_table",
+        "table_name",
         "dataset_id",
         "dataset_name",
+        "dataset_description",
         "dataset_identification_status",
         "current_snapshot_id",
         "previous_snapshot_id",
         "previous_approved_snapshot_id",
+        "snapshot_status",
         "workflow_status",
         "current_agent",
         "next_agent",
         "approval_required",
         "approval_status",
         "approval_type",
+        "approval_message",
         "quality_results",
+        "validation_status",
         "comparison_result",
+        "comparison_results",
+        "comparison_status",
         "impact_result",
+        "impact_results",
+        "affected_reports",
+        "impact_status",
         "report_result",
+        "report_status",
         "findings",
-        "errors"
+        "errors",
+        "business_key_recommendation",
+        "approved_business_key",
+        "business_key_candidates",
+        "issue_insertion_status"
     ]
 
     context = {}
@@ -72,75 +172,155 @@ def build_workflow_context(state):
         if value is not None:
             context[field] = value
 
-    context_text = pformat(
+    return pformat(
         context,
         width=100,
         sort_dicts=False
-    )
-
-    # Prevent an unnecessarily large prompt.
-    return context_text[:15000]
+    )[:15000]
 
 
 # ============================================================
-# 3. SYSTEM INSTRUCTIONS
+# 5. SYSTEM PROMPT
 # ============================================================
 
 def create_system_prompt(state):
 
     workflow_context = build_workflow_context(state)
 
+    active_context = get_active_context(state)
+
     return f"""
-You are NEXUS AI, an intelligent data quality assistant.
+You are NEXUS AI, an intelligent multi-agent
+Data Quality and Data Analysis Assistant.
 
-You help data analysts understand datasets, validation
-results, snapshots, schema changes, and report impacts.
+You help analysts understand their datasets,
+agents, validation results, snapshots, schema changes,
+business-key recommendations, and report impacts.
 
-CURRENT WORKFLOW INFORMATION:
+
+============================================================
+EXISTING SPECIALIST AGENTS
+============================================================
+
+{pformat(AGENT_DESCRIPTIONS, width=100)}
+
+WORKFLOW EXECUTION ORDER:
+
+{pformat(WORKFLOW_SEQUENCE)}
+
+
+============================================================
+CURRENT DATASET CONTEXT
+============================================================
+
+{pformat(active_context, width=100)}
+
+
+============================================================
+ACTUAL WORKFLOW RESULTS
+============================================================
+
 {workflow_context}
 
 
-YOUR RESPONSIBILITIES:
+============================================================
+YOUR RESPONSIBILITIES
+============================================================
 
-1. Understand the analyst's question.
-2. Use the available tools when real database information
+1. Answer questions about the existing NEXUS AI architecture.
+
+2. Explain what each specialist agent does.
+
+3. Explain the complete workflow and the responsibilities
+   of each agent.
+
+4. Answer questions using actual workflow results.
+
+5. Use available tools when fresh Databricks information
    is required.
-3. Explain tool results in simple, clear English.
-4. Use the workflow information when it is relevant.
-5. Clearly distinguish confirmed facts from assumptions.
-6. If information is unavailable, say so.
-7. Never invent row counts, null counts, duplicate counts,
-   snapshot IDs, validation results, or report impacts.
-8. Explain why a validation check failed when the actual
-   results provide enough information.
-9. If a business key or analyst approval is required,
-   explain why it is required.
 
-TOOL RULES:
+6. Explain validation failures using actual findings.
 
-- Use the available tools for database questions.
-- Do not guess tool results.
-- Do not claim a tool was executed if it was not.
-- Use the appropriate dataset/table argument when needed.
-- Do not make changes to datasets or database records.
-- Do not bypass human approval checkpoints.
+7. Explain differences between current and previous
+   approved snapshots.
 
-CONVERSATION STYLE:
+8. Explain affected reports using actual impact results.
+
+9. Explain why analyst approval is required.
+
+10. Explain business-key recommendations without treating
+    an LLM recommendation as analyst approval.
+
+11. Clearly distinguish available information from
+    information that has not yet been generated.
+
+12. Never invent row counts, column names, snapshot IDs,
+    validation results, or report impacts.
+
+
+============================================================
+TOOL RULES
+============================================================
+
+Use available tools for actual database information.
+
+Available tools include:
+
+- null_check_tool
+- duplicate_check_tool
+- null_duplicate_tool
+- schema_check_tool
+- datatype_check_tool
+- snapshot_history_tool
+- compare_latest_nulls_tool
+- compare_latest_snapshots_tool
+- compare_selected_snapshots_tool
+- compare_tables_tool
+- validate_aggregation_tool
+- dataset_info_tool
+- get_row_tool
+- filter_data_tool
+- aggregate_data_tool
+- get_record_by_id_tool
+- schema_tables_tool
+
+Do not claim that a tool was executed unless it actually ran.
+
+Do not invent tool results.
+
+Use the active dataset when the user does not specify
+another table.
+
+Use the current and previous snapshot IDs when appropriate.
+
+Never bypass analyst approval.
+
+Do not insert, update, or delete database records.
+
+If information is not available, clearly say so.
+
+
+============================================================
+CONVERSATION STYLE
+============================================================
 
 - Answer in English.
-- Use beginner-friendly explanations.
+- Use simple, beginner-friendly explanations.
 - Be direct and practical.
-- Use bullet points when they improve clarity.
+- Use bullet points when useful.
+- Remember earlier messages in this conversation.
+- Understand follow-up questions using conversation history.
 """
 
 
 # ============================================================
-# 4. FORMAT TOOL OUTPUT
+# 6. FORMAT TOOL OUTPUT
 # ============================================================
 
 def format_tool_result(result):
 
     try:
+
         return pformat(
             result,
             width=100,
@@ -148,19 +328,108 @@ def format_tool_result(result):
         )
 
     except Exception:
+
         return str(result)
 
 
 # ============================================================
-# 5. EXECUTE LLM TOOL CALLS
+# 7. ADD DEFAULT DATASET AND SNAPSHOT ARGUMENTS
 # ============================================================
 
-def execute_tool_call(tool_call):
-    """
-    Execute one tool selected by the LLM.
-    """
+def prepare_tool_arguments(tool_name, tool_args, state):
+
+    args = dict(tool_args or {})
+
+    context = get_active_context(state)
+
+    table_name = context["table_name"]
+
+    current_snapshot = context["current_snapshot_id"]
+
+    previous_snapshot = context["previous_snapshot_id"]
+
+    # --------------------------------------------------------
+    # DATASET ARGUMENTS
+    # --------------------------------------------------------
+
+    table_argument_tools = {
+        "dataset_info_tool": "table_name",
+        "get_row_tool": "table_name",
+        "filter_data_tool": "table_name",
+        "aggregate_data_tool": "table_name",
+        "snapshot_history_tool": "source_table",
+        "compare_latest_nulls_tool": "source_table",
+        "compare_latest_snapshots_tool": "source_table",
+        "compare_selected_snapshots_tool": "source_table"
+    }
+
+    argument_name = table_argument_tools.get(tool_name)
+
+    if (
+        argument_name
+        and not args.get(argument_name)
+        and table_name
+    ):
+
+        args[argument_name] = table_name
+
+    # --------------------------------------------------------
+    # CURRENT SNAPSHOT ARGUMENTS
+    # --------------------------------------------------------
+
+    current_snapshot_tools = {
+        "null_check_tool": "snapshot_id",
+        "duplicate_check_tool": "snapshot_id",
+        "null_duplicate_tool": "snapshot_id"
+    }
+
+    argument_name = current_snapshot_tools.get(tool_name)
+
+    if (
+        argument_name
+        and not args.get(argument_name)
+        and current_snapshot
+    ):
+
+        args[argument_name] = current_snapshot
+
+    # --------------------------------------------------------
+    # PREVIOUS AND CURRENT SNAPSHOT ARGUMENTS
+    # --------------------------------------------------------
+
+    if tool_name == "schema_check_tool":
+
+        if not args.get("snapshot_id_1") and previous_snapshot:
+            args["snapshot_id_1"] = previous_snapshot
+
+        if not args.get("snapshot_id_2") and current_snapshot:
+            args["snapshot_id_2"] = current_snapshot
+
+    if tool_name == "datatype_check_tool":
+
+        if (
+            not args.get("previous_snapshot_id")
+            and previous_snapshot
+        ):
+            args["previous_snapshot_id"] = previous_snapshot
+
+        if (
+            not args.get("current_snapshot_id")
+            and current_snapshot
+        ):
+            args["current_snapshot_id"] = current_snapshot
+
+    return args
+
+
+# ============================================================
+# 8. EXECUTE LLM TOOL CALLS
+# ============================================================
+
+def execute_tool_call(tool_call, state):
 
     tool_name = tool_call.get("name")
+
     tool_args = tool_call.get("args", {})
 
     if tool_name not in TOOL_MAP:
@@ -171,6 +440,12 @@ def execute_tool_call(tool_call):
         )
 
     selected_tool = TOOL_MAP[tool_name]
+
+    tool_args = prepare_tool_arguments(
+        tool_name,
+        tool_args,
+        state
+    )
 
     print(f"\n[NEXUS TOOL] Executing: {tool_name}")
 
@@ -186,13 +461,11 @@ def execute_tool_call(tool_call):
 
         print("[NEXUS TOOL] Failed:", error)
 
-        return (
-            f"Tool execution failed: {str(error)}"
-        )
+        return f"Tool execution failed: {str(error)}"
 
 
 # ============================================================
-# 6. TERMINAL CHAT
+# 9. TERMINAL CHAT
 # ============================================================
 
 def run_terminal_chat(state):
@@ -202,12 +475,33 @@ def run_terminal_chat(state):
     print("NEXUS AI - ANALYST CHAT")
     print("=" * 75)
 
+    context = get_active_context(state)
+
     print("\nWorkflow status:", state.get("workflow_status"))
+
     print("Dataset:", state.get("dataset_name"))
-    print("\nAsk questions about your dataset and validation results.")
-    print("Type 'exit' or 'quit' to close the chat.")
+
+    print("Source table:", context.get("table_name"))
+
+    print("Current snapshot:", context.get("current_snapshot_id"))
+
+    print("Previous approved snapshot:", context.get("previous_snapshot_id"))
+
+    print("\nYou can ask questions about:")
+
+    print("- Your NEXUS AI agents")
+    print("- Dataset identification")
+    print("- Schema mapping and normalization")
+    print("- Data quality validation")
+    print("- Snapshot comparisons")
+    print("- Business-key recommendations")
+    print("- Report impact analysis")
+    print("- Final quality reports")
+
+    print("\nType 'exit' or 'quit' to close the chat.")
 
     if not CHAT_TOOLS:
+
         print("\nNo tools are available for the chat.")
         return
 
@@ -219,7 +513,6 @@ def run_terminal_chat(state):
 
         print("\nCould not connect tools to the LLM.")
         print(error)
-
         return
 
     messages = [
@@ -265,7 +558,7 @@ def run_terminal_chat(state):
                     []
                 )
 
-                # No tool call: display final LLM response.
+                # Final response without tool calls.
                 if not tool_calls:
 
                     print("\nNEXUS AI:")
@@ -277,11 +570,12 @@ def run_terminal_chat(state):
 
                     break
 
-                # Execute tools selected by the LLM.
+                # Execute requested tools.
                 for tool_call in tool_calls:
 
                     result = execute_tool_call(
-                        tool_call
+                        tool_call,
+                        state
                     )
 
                     messages.append(
@@ -294,9 +588,8 @@ def run_terminal_chat(state):
             else:
 
                 print(
-                    "\nNEXUS AI: I reached the tool execution "
-                    "limit for this question. Please try a "
-                    "more specific question."
+                    "\nNEXUS AI: Tool execution limit reached. "
+                    "Please try a more specific question."
                 )
 
         except KeyboardInterrupt:
