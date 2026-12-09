@@ -1,6 +1,5 @@
 
 import uuid
-
 from datetime import datetime, timezone
 
 from pipeline.ingestion import (
@@ -8,7 +7,11 @@ from pipeline.ingestion import (
     get_full_table_name
 )
 
-from config.settings import dataset_registry_table
+from config.settings import (
+    dataset_registry_table,
+    catalog_name,
+    schema_name
+)
 
 
 # ============================================================
@@ -26,11 +29,10 @@ SUPPORTED_SOURCE_TYPES = {
 # ============================================================
 
 def get_registry_table():
-    """
-    Return the fully qualified Databricks registry table name.
-    """
 
-    return get_full_table_name(dataset_registry_table)
+    return get_full_table_name(
+        dataset_registry_table
+    )
 
 
 # ============================================================
@@ -38,9 +40,6 @@ def get_registry_table():
 # ============================================================
 
 def escape_sql_string(value):
-    """
-    Safely escape string values before using them in SQL literals.
-    """
 
     if value is None:
         return ""
@@ -49,13 +48,99 @@ def escape_sql_string(value):
 
 
 # ============================================================
-# 4. CREATE REGISTRY TABLE
+# 4. NORMALIZE DATABRICKS TABLE NAME
+# ============================================================
+
+def normalize_databricks_source_name(source_name):
+    """
+    Convert different representations of the same Databricks
+    table into one canonical name.
+
+    Examples:
+
+        aa_dataset
+        aditya.newfile.aa_dataset
+        `aditya`.`newfile`.`aa_dataset`
+
+    All become:
+
+        aditya.newfile.aa_dataset
+
+    One-part names use the configured catalog and schema.
+    Two-part names use the configured catalog.
+    Three-part names use the supplied catalog, schema and table.
+    """
+
+    if not isinstance(source_name, str) or not source_name.strip():
+        raise ValueError("Databricks source name is required.")
+
+    parts = [
+        part.strip().strip("`").strip()
+        for part in source_name.strip().split(".")
+    ]
+
+    if any(not part for part in parts):
+        raise ValueError(
+            f"Invalid Databricks table name: {source_name}"
+        )
+
+    if len(parts) == 1:
+
+        catalog = str(catalog_name).strip().strip("`")
+        schema = str(schema_name).strip().strip("`")
+        table = parts[0]
+
+    elif len(parts) == 2:
+
+        catalog = str(catalog_name).strip().strip("`")
+        schema, table = parts
+
+    elif len(parts) == 3:
+
+        catalog, schema, table = parts
+
+    else:
+
+        raise ValueError(
+            f"Invalid Databricks table name: {source_name}"
+        )
+
+    return ".".join(
+        [
+            catalog.lower(),
+            schema.lower(),
+            table.lower()
+        ]
+    )
+
+
+# ============================================================
+# 5. NORMALIZE SOURCE IDENTITY
+# ============================================================
+
+def normalize_source_name(source_type, source_name):
+    """
+    Normalize a source name according to its source type.
+    """
+
+    source_type = str(source_type).strip().upper()
+
+    if not isinstance(source_name, str) or not source_name.strip():
+        raise ValueError("Source name is required.")
+
+    if source_type == "DATABRICKS_TABLE":
+
+        return normalize_databricks_source_name(source_name)
+
+    # File upload names are compared without case sensitivity.
+    return source_name.strip().lower()
+
+
+# ============================================================
+# 6. CREATE REGISTRY TABLE
 # ============================================================
 
 def create_registry_table():
-    """
-    Create the central dataset registry table if it does not exist.
-    """
 
     table_name = get_registry_table()
 
@@ -83,13 +168,10 @@ def create_registry_table():
 
 
 # ============================================================
-# 5. LOAD REGISTRY
+# 7. LOAD REGISTRY
 # ============================================================
 
 def load_registry():
-    """
-    Load all registered dataset records from Databricks.
-    """
 
     create_registry_table()
 
@@ -129,21 +211,17 @@ def load_registry():
 
 
 # ============================================================
-# 6. SAVE REGISTRY
+# 8. SAVE REGISTRY
 # ============================================================
 
 def save_registry(registry):
     """
-    Insert or update registry records in Databricks.
-
-    Existing records are updated using dataset_id.
-    Records not supplied are not deleted.
+    Insert or update registry records using dataset_id.
+    Existing records not supplied are preserved.
     """
 
     if not isinstance(registry, list):
-        raise ValueError(
-            "Registry must be a list."
-        )
+        raise ValueError("Registry must be a list.")
 
     create_registry_table()
 
@@ -233,7 +311,7 @@ def save_registry(registry):
 
 
 # ============================================================
-# 7. REGISTER NEW DATASET
+# 9. REGISTER NEW DATASET
 # ============================================================
 
 def register_dataset(
@@ -243,30 +321,22 @@ def register_dataset(
     description=None
 ):
     """
-    Register a new dataset in Databricks.
+    Register a new dataset.
 
-    Supported sources:
-        FILE_UPLOAD
-        DATABRICKS_TABLE
+    If the source already exists, reuse its existing registration.
     """
 
     if (
-        not dataset_name
-        or not isinstance(dataset_name, str)
+        not isinstance(dataset_name, str)
         or not dataset_name.strip()
     ):
-        raise ValueError(
-            "Dataset name is required."
-        )
+        raise ValueError("Dataset name is required.")
 
     if (
-        not source_name
-        or not isinstance(source_name, str)
+        not isinstance(source_name, str)
         or not source_name.strip()
     ):
-        raise ValueError(
-            "Source name is required."
-        )
+        raise ValueError("Source name is required.")
 
     source_type = str(source_type).strip().upper()
 
@@ -276,9 +346,19 @@ def register_dataset(
         )
 
     dataset_name = dataset_name.strip()
-    source_name = source_name.strip()
 
-    # Check whether the source is already registered.
+    # Store Databricks sources in canonical form.
+    if source_type == "DATABRICKS_TABLE":
+
+        source_name = normalize_databricks_source_name(
+            source_name
+        )
+
+    else:
+
+        source_name = source_name.strip()
+
+    # Check for an existing registration.
 
     existing_dataset = get_dataset_by_source(
         source_type,
@@ -291,8 +371,6 @@ def register_dataset(
             "status": "ALREADY_REGISTERED",
             "dataset": existing_dataset
         }
-
-    # Generate a unique dataset ID.
 
     dataset_id = str(uuid.uuid4())
 
@@ -308,8 +386,6 @@ def register_dataset(
         ).isoformat()
     }
 
-    # Save the new record in Databricks.
-
     save_registry([record])
 
     return {
@@ -319,18 +395,13 @@ def register_dataset(
 
 
 # ============================================================
-# 8. GET DATASET BY ID
+# 10. GET DATASET BY ID
 # ============================================================
 
 def get_dataset(dataset_id):
-    """
-    Retrieve one dataset using its unique ID.
-    """
 
     if not dataset_id:
-        raise ValueError(
-            "Dataset ID is required."
-        )
+        raise ValueError("Dataset ID is required.")
 
     registry = load_registry()
 
@@ -343,7 +414,7 @@ def get_dataset(dataset_id):
 
 
 # ============================================================
-# 9. GET DATASET BY SOURCE
+# 11. GET DATASET BY SOURCE
 # ============================================================
 
 def get_dataset_by_source(
@@ -351,58 +422,83 @@ def get_dataset_by_source(
     source_name
 ):
     """
-    Find a registered dataset using its source type and name.
+    Find a registered dataset by normalized source identity.
+
+    If duplicate registrations already exist, return the oldest
+    registration to preserve its existing snapshot history.
     """
 
     if not source_name:
-        raise ValueError(
-            "Source name is required."
-        )
+        raise ValueError("Source name is required.")
 
     source_type = str(source_type).strip().upper()
-    normalized_source = source_name.strip().lower()
+
+    normalized_source = normalize_source_name(
+        source_type,
+        source_name
+    )
 
     registry = load_registry()
 
+    matching_datasets = []
+
     for item in registry:
 
-        if (
-            item["source_type"].upper() == source_type
-            and item["source_name"].strip().lower()
-            == normalized_source
-            and item["status"] == "REGISTERED"
-        ):
+        item_source_type = str(
+            item.get("source_type", "")
+        ).strip().upper()
 
-            return item
+        if item_source_type != source_type:
+            continue
 
-    return None
+        if str(item.get("status", "")).upper() != "REGISTERED":
+            continue
+
+        try:
+
+            registered_source = normalize_source_name(
+                item_source_type,
+                item.get("source_name", "")
+            )
+
+        except ValueError:
+
+            continue
+
+        if registered_source == normalized_source:
+
+            matching_datasets.append(item)
+
+    if not matching_datasets:
+        return None
+
+    # Preserve the oldest registration and its snapshot history.
+    matching_datasets.sort(
+        key=lambda item: item.get("created_at") or ""
+    )
+
+    return matching_datasets[0]
 
 
 # ============================================================
-# 10. GET ALL REGISTERED DATASETS
+# 12. GET ALL REGISTERED DATASETS
 # ============================================================
 
 def get_all_datasets():
-    """
-    Return all active registered datasets.
-    """
 
     registry = load_registry()
 
     return [
         item
         for item in registry
-        if item["status"] == "REGISTERED"
+        if str(item.get("status", "")).upper() == "REGISTERED"
     ]
 
 
 # ============================================================
-# 11. CHECK DATASET REGISTRATION
+# 13. CHECK DATASET REGISTRATION
 # ============================================================
 
 def is_dataset_registered(dataset_id):
-    """
-    Check whether a dataset ID exists in the registry.
-    """
 
     return get_dataset(dataset_id) is not None

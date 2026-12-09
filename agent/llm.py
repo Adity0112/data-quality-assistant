@@ -4,23 +4,23 @@ from databricks.sdk import WorkspaceClient
 
 from config.settings import (
     databricks_host,
-    databricks_tokken
+    databricks_token
 )
 
 
-# ----------------------------------
+# ==========================================
 # 1. CONNECT TO DATABRICKS
-# ----------------------------------
+# ==========================================
 
 workspace_client = WorkspaceClient(
     host=databricks_host,
-    token=databricks_tokken
+    token=databricks_token
 )
 
 
-# ----------------------------------
+# ==========================================
 # 2. INITIALIZE LLM
-# ----------------------------------
+# ==========================================
 
 llm = ChatDatabricks(
     endpoint="databricks-meta-llama-3-1-8b-instruct",

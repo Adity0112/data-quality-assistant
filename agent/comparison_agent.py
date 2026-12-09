@@ -64,16 +64,15 @@ def validate_snapshot_dataset(
     """
     Confirm both snapshots belong to the same logical dataset.
 
-    The previous snapshot must be APPROVED.
-    The current snapshot may be PENDING_APPROVAL because
-    it is the new version being investigated.
+    Previous snapshot must be APPROVED.
+    Current snapshot may be PENDING_APPROVAL.
     """
 
     current_info = get_snapshot_info(
         current_snapshot_id
     )
 
-    # Check current snapshot dataset identity.
+    # Validate current snapshot dataset identity.
     if (
         expected_dataset_id
         and current_info["dataset_id"] != expected_dataset_id
@@ -92,13 +91,13 @@ def validate_snapshot_dataset(
             "the expected source table."
         )
 
-    if current_info["approval_status"] == "REJECTED":
+    if str(current_info.get("approval_status", "")).upper() == "REJECTED":
         raise ValueError(
             "Current snapshot has been rejected and cannot "
             "be compared."
         )
 
-    # First snapshot: there is no previous baseline.
+    # First snapshot: no previous baseline.
     if not previous_snapshot_id:
 
         return {
@@ -112,12 +111,12 @@ def validate_snapshot_dataset(
         previous_snapshot_id
     )
 
-    # Validate same logical dataset.
     snapshot_information = validate_same_table_snapshots(
         previous_snapshot_id,
         current_snapshot_id
     )
 
+    # Validate dataset identity.
     if (
         expected_dataset_id
         and snapshot_information["dataset_id"] != expected_dataset_id
@@ -127,8 +126,27 @@ def validate_snapshot_dataset(
             "registered dataset ID."
         )
 
+    # Validate previous snapshot source table too.
+    if (
+        expected_source_table
+        and previous_info["source_table"] != expected_source_table
+    ):
+        raise ValueError(
+            "Previous snapshot source table does not match "
+            "the expected source table."
+        )
+
+    if (
+        previous_info["source_table"]
+        != current_info["source_table"]
+    ):
+        raise ValueError(
+            "Previous and current snapshots belong to "
+            "different source tables."
+        )
+
     # Previous snapshot must be approved.
-    if previous_info["approval_status"] != "APPROVED":
+    if str(previous_info.get("approval_status", "")).upper() != "APPROVED":
 
         raise ValueError(
             "Previous snapshot is not approved. "
@@ -172,8 +190,7 @@ def create_comparison_finding(
 
 def build_comparison_findings(comparison_result):
     """
-    Read the exact output structure returned by
-    pipeline.version_comparator.
+    Convert comparison results into structured findings.
     """
 
     findings = []
@@ -374,6 +391,52 @@ def build_comparison_findings(comparison_result):
         )
 
     # ------------------------------------------
+    # INSERTED RECORDS
+    # ------------------------------------------
+
+    inserted_records = value_comparison.get(
+        "inserted_records"
+    )
+
+    if inserted_records is not None and inserted_records > 0:
+
+        findings.append(
+            create_comparison_finding(
+                check_name="INSERTED_RECORDS",
+                status="WARNING",
+                message=(
+                    f"{inserted_records} new records were detected."
+                ),
+                details={
+                    "inserted_records": inserted_records
+                }
+            )
+        )
+
+    # ------------------------------------------
+    # DELETED RECORDS
+    # ------------------------------------------
+
+    deleted_records = value_comparison.get(
+        "deleted_records"
+    )
+
+    if deleted_records is not None and deleted_records > 0:
+
+        findings.append(
+            create_comparison_finding(
+                check_name="DELETED_RECORDS",
+                status="WARNING",
+                message=(
+                    f"{deleted_records} records were removed."
+                ),
+                details={
+                    "deleted_records": deleted_records
+                }
+            )
+        )
+
+    # ------------------------------------------
     # MODIFIED RECORDS
     # ------------------------------------------
 
@@ -381,7 +444,7 @@ def build_comparison_findings(comparison_result):
         "modified_records"
     )
 
-    if modified_records:
+    if modified_records is not None and modified_records > 0:
 
         findings.append(
             create_comparison_finding(
@@ -399,20 +462,60 @@ def build_comparison_findings(comparison_result):
 
 
 # ==================================================
-# 5. MAIN COMPARISON AGENT
+# 5. BUILD BUSINESS KEY APPROVAL REQUEST
+# ==================================================
+
+def build_business_key_approval_request(value_comparison):
+    """
+    Prepare structured information for the future LLM.
+
+    The LLM will recommend a possible business key.
+    The analyst must approve it before record comparison.
+    """
+
+    reason_code = value_comparison.get(
+        "reason_code",
+        "BUSINESS_KEY_MISSING"
+    )
+
+    return {
+        "approval_type": "BUSINESS_KEY",
+        "reason_code": reason_code,
+        "message": value_comparison.get(
+            "message",
+            "Business key review is required."
+        ),
+        "candidate_columns": value_comparison.get(
+            "candidate_columns",
+            []
+        ),
+        "key_columns": value_comparison.get(
+            "key_columns",
+            []
+        ),
+        "llm_recommendation_required": True,
+        "analyst_approval_required": True,
+        "approved": False
+    }
+
+
+# ==================================================
+# 6. MAIN COMPARISON AGENT
 # ==================================================
 
 def comparison_agent(state):
     """
     Comparison Agent responsibilities:
 
-    1. Validate the current snapshot.
-    2. Find the previous approved snapshot.
-    3. Verify logical dataset identity.
-    4. Compare schema, data types, row counts,
-       null counts, duplicate counts and values.
-    5. Request business-key approval when required.
-    6. Pass comparison findings to the impact agent.
+    1. Validate current and previous snapshots.
+    2. Verify logical dataset identity.
+    3. Compare schema, datatypes, row counts,
+       null counts and duplicate counts.
+    4. Compare inserted, deleted and modified records
+       when an approved business key is available.
+    5. Request LLM recommendation and analyst approval
+       when the business key is missing or invalid.
+    6. Pass completed comparison findings to impact analysis.
 
     This agent does not modify snapshot data.
     """
@@ -526,7 +629,7 @@ def comparison_agent(state):
         )
 
         # ------------------------------------------
-        # STEP 6: BUILD FINDINGS
+        # STEP 6: BUILD COMPARISON FINDINGS
         # ------------------------------------------
 
         comparison_findings = build_comparison_findings(
@@ -534,7 +637,7 @@ def comparison_agent(state):
         )
 
         # ------------------------------------------
-        # STEP 7: CHECK BUSINESS KEY REVIEW
+        # STEP 7: CHECK BUSINESS KEY STATUS
         # ------------------------------------------
 
         value_comparison = comparison_result.get(
@@ -544,15 +647,15 @@ def comparison_agent(state):
 
         if value_comparison.get("status") == "REVIEW_REQUIRED":
 
+            approval_request = build_business_key_approval_request(
+                value_comparison
+            )
+
             review_finding = create_comparison_finding(
                 check_name="BUSINESS_KEY_REVIEW",
                 status="REVIEW_REQUIRED",
-                message=(
-                    "Schema and dataset-level comparison completed, "
-                    "but record-level comparison requires an "
-                    "analyst-approved business key."
-                ),
-                details=value_comparison
+                message=approval_request["message"],
+                details=approval_request
             )
 
             comparison_findings.append(review_finding)
@@ -567,13 +670,19 @@ def comparison_agent(state):
                 "comparison_status": "REVIEW_REQUIRED",
                 "comparison_findings": comparison_findings,
                 "findings": existing_findings + comparison_findings,
+
                 "approval_required": True,
                 "approval_type": "BUSINESS_KEY",
                 "approval_status": "PENDING",
+                "approval_request": approval_request,
+
                 "approval_message": (
-                    "Please provide or approve a unique business key "
-                    "before record-level comparison can continue."
+                    "The business key is missing or invalid. "
+                    "The LLM must recommend a suitable key, "
+                    "and the analyst must approve it before "
+                    "record-level comparison can continue."
                 ),
+
                 "workflow_status": "WAITING_FOR_APPROVAL",
                 "current_agent": "COMPARISON_AGENT",
                 "next_agent": "HUMAN_REVIEW",
@@ -625,10 +734,12 @@ def comparison_agent(state):
             "comparison_status": comparison_status,
             "comparison_findings": comparison_findings,
             "findings": all_findings,
+
             "snapshot_status": "COMPARED",
             "approval_required": False,
             "approval_type": None,
             "approval_status": "NOT_REQUIRED",
+
             "workflow_status": "IN_PROGRESS",
             "current_agent": "COMPARISON_AGENT",
             "next_agent": "IMPACT_AGENT",

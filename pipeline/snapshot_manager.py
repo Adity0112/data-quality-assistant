@@ -69,6 +69,10 @@ def validate_source_table(source_table):
     return source_table
 
 
+# ============================================================
+# 2. DATASET REGISTRY VALIDATION
+# ============================================================
+
 def get_dataset_id(source_table):
     """
     Find the registered dataset ID for a source table.
@@ -76,23 +80,141 @@ def get_dataset_id(source_table):
     Returns None if the source has not been registered.
     """
 
-    try:
-        from pipeline.dataset_registry import (
-            get_dataset_by_source
-        )
+    from pipeline.dataset_registry import (
+        get_dataset_by_source
+    )
 
-        dataset = get_dataset_by_source(
-            "DATABRICKS_TABLE",
-            source_table
-        )
+    dataset = get_dataset_by_source(
+        "DATABRICKS_TABLE",
+        source_table
+    )
 
-        if dataset:
-            return dataset["dataset_id"]
-
-    except Exception:
-        raise
+    if dataset:
+        return dataset["dataset_id"]
 
     return None
+
+
+def validate_dataset_identity(source_table, dataset_id):
+    """
+    Verify that a supplied dataset ID belongs to the
+    requested Databricks source table.
+
+    This prevents a snapshot from being associated
+    with another dataset's registration.
+    """
+
+    from pipeline.dataset_registry import (
+        get_dataset,
+        get_dataset_by_source
+    )
+
+    source_table = validate_source_table(source_table)
+
+    if not dataset_id or not isinstance(dataset_id, str):
+        raise ValueError(
+            "A valid dataset_id is required."
+        )
+
+    # --------------------------------------------------------
+    # CHECK THAT THE DATASET ID EXISTS
+    # --------------------------------------------------------
+
+    dataset = get_dataset(dataset_id)
+
+    if not dataset:
+
+        raise ValueError(
+            f"Dataset ID does not exist in registry: {dataset_id}"
+        )
+
+    if dataset.get("source_type") != "DATABRICKS_TABLE":
+
+        raise ValueError(
+            f"Dataset ID {dataset_id} is not registered "
+            "as a DATABRICKS_TABLE."
+        )
+
+    # --------------------------------------------------------
+    # CHECK THAT THE SOURCE TABLE MATCHES THE DATASET ID
+    # --------------------------------------------------------
+
+    registered_source = get_dataset_by_source(
+        source_type="DATABRICKS_TABLE",
+        source_name=source_table
+    )
+
+    if not registered_source:
+
+        raise ValueError(
+            f"Source table '{source_table}' is not registered."
+        )
+
+    registered_dataset_id = registered_source["dataset_id"]
+
+    if registered_dataset_id != dataset_id:
+
+        raise ValueError(
+            "DATASET IDENTITY MISMATCH: "
+            f"Provided dataset ID: {dataset_id}. "
+            f"Registered dataset ID for source '{source_table}': "
+            f"{registered_dataset_id}. "
+            "Snapshot creation stopped to prevent incorrect "
+            "dataset association."
+        )
+
+    return dataset
+
+
+def resolve_dataset_id(source_table, dataset_id=None):
+    """
+    Resolve and validate the dataset ID before snapshot creation.
+
+    If an ID is supplied by LangGraph, validate and preserve it.
+
+    If no ID is supplied, use the registry lookup as a
+    backward-compatible fallback.
+    """
+
+    source_table = validate_source_table(source_table)
+
+    # Preferred path: use the ID supplied by the workflow.
+    if dataset_id:
+
+        dataset = validate_dataset_identity(
+            source_table=source_table,
+            dataset_id=dataset_id
+        )
+
+        print(
+            f"[SNAPSHOT] Using workflow dataset ID: "
+            f"{dataset['dataset_id']}"
+        )
+
+        return dataset["dataset_id"]
+
+    # Backward-compatible fallback.
+    print(
+        "[SNAPSHOT] No dataset ID supplied. "
+        "Looking up the registered source."
+    )
+
+    resolved_dataset_id = get_dataset_id(source_table)
+
+    if not resolved_dataset_id:
+
+        raise ValueError(
+            f"Dataset '{source_table}' is not registered. "
+            "Register the dataset before creating a snapshot."
+        )
+
+    # Validate the ID returned by the fallback lookup too.
+    validate_dataset_identity(
+        source_table=source_table,
+        dataset_id=resolved_dataset_id
+    )
+
+    return resolved_dataset_id
 
 
 def get_snapshot_storage_name(source_table, snapshot_id):
@@ -115,7 +237,7 @@ def get_snapshot_storage_name(source_table, snapshot_id):
 
 
 # ============================================================
-# 2. CENTRAL METADATA TABLE NAMES
+# 3. CENTRAL METADATA TABLE NAMES
 # ============================================================
 
 def get_snapshot_table():
@@ -133,7 +255,7 @@ def get_schema_history_table():
 
 
 # ============================================================
-# 3. CREATE SNAPSHOT HISTORY METADATA TABLE
+# 4. CREATE SNAPSHOT HISTORY METADATA TABLE
 # ============================================================
 
 def create_history_table(source_table=None):
@@ -163,9 +285,6 @@ def create_history_table(source_table=None):
     """
 
     execute_query(query)
-
-    # Support an older snapshot_history table by adding
-    # any missing metadata columns.
 
     existing_columns = {
         column["column_name"].lower()
@@ -203,7 +322,7 @@ def create_history_table(source_table=None):
 
 
 # ============================================================
-# 4. CREATE CENTRAL SCHEMA HISTORY TABLE
+# 5. CREATE CENTRAL SCHEMA HISTORY TABLE
 # ============================================================
 
 def create_snapshot_schema_table():
@@ -263,7 +382,7 @@ def create_snapshot_schema_table():
 
 
 # ============================================================
-# 5. SAVE SNAPSHOT SCHEMA
+# 6. SAVE SNAPSHOT SCHEMA
 # ============================================================
 
 def save_snapshot_schema(
@@ -281,6 +400,11 @@ def save_snapshot_schema(
 
     if not source_schema:
         raise ValueError("Source schema is empty.")
+
+    if not dataset_id:
+        raise ValueError(
+            "Dataset ID is required to save snapshot schema."
+        )
 
     create_snapshot_schema_table()
 
@@ -337,7 +461,7 @@ def save_snapshot_schema(
 
 
 # ============================================================
-# 6. CREATE INDIVIDUAL SNAPSHOT DATA TABLE
+# 7. CREATE INDIVIDUAL SNAPSHOT DATA TABLE
 # ============================================================
 
 def create_snapshot_data_table(
@@ -353,6 +477,11 @@ def create_snapshot_data_table(
 
     source_table = validate_source_table(source_table)
     snapshot_id = validate_snapshot_id(snapshot_id)
+
+    if not dataset_id:
+        raise ValueError(
+            "Dataset ID is required to create a snapshot."
+        )
 
     source = get_full_table_name(source_table)
 
@@ -428,7 +557,7 @@ def create_snapshot_data_table(
 
 
 # ============================================================
-# 7. SAVE SNAPSHOT METADATA
+# 8. SAVE SNAPSHOT METADATA
 # ============================================================
 
 def save_snapshot_metadata(
@@ -442,6 +571,11 @@ def save_snapshot_metadata(
     """
     Store metadata describing the snapshot.
     """
+
+    if not dataset_id:
+        raise ValueError(
+            "Dataset ID is required for snapshot metadata."
+        )
 
     create_history_table()
 
@@ -480,6 +614,7 @@ def save_snapshot_metadata(
     execute_query(query)
 
     return {
+        "dataset_id": dataset_id,
         "snapshot_id": snapshot_id,
         "approval_status": "PENDING_APPROVAL",
         "status": "SUCCESS"
@@ -487,67 +622,90 @@ def save_snapshot_metadata(
 
 
 # ============================================================
-# 8. SAVE BRONZE SNAPSHOT
+# 9. SAVE BRONZE SNAPSHOT
 # ============================================================
 
-def save_bronze_snapshot(source_table):
+def save_bronze_snapshot(source_table, dataset_id=None):
     """
     Save a new independent snapshot for a registered dataset.
 
-    Flow:
-        1. Identify dataset.
-        2. Read source schema.
-        3. Create snapshot-specific Delta table.
-        4. Save schema metadata.
-        5. Save snapshot metadata.
+    Preferred workflow:
+        1. Receive dataset_id from LangGraph state.
+        2. Validate dataset_id against the source registry.
+        3. Read source schema.
+        4. Create snapshot-specific Delta table.
+        5. Save schema metadata.
+        6. Save snapshot metadata.
+
+    If dataset_id is not supplied, use registry lookup
+    as a backward-compatible fallback.
     """
 
     source_table = validate_source_table(source_table)
+
+    # --------------------------------------------------------
+    # RESOLVE AND VALIDATE DATASET IDENTITY FIRST
+    # --------------------------------------------------------
+
+    resolved_dataset_id = resolve_dataset_id(
+        source_table=source_table,
+        dataset_id=dataset_id
+    )
+
+    print(
+        f"[SNAPSHOT] Validated dataset ID: {resolved_dataset_id}"
+    )
+
+    # --------------------------------------------------------
+    # READ SOURCE SCHEMA
+    # --------------------------------------------------------
 
     source_schema = get_table_schema(source_table)
 
     if not source_schema:
         raise ValueError("Source table has no columns.")
 
-    # Find the dataset registration.
-
-    dataset_id = get_dataset_id(source_table)
-
-    if not dataset_id:
-        raise ValueError(
-            f"Dataset '{source_table}' is not registered. "
-            "Register the dataset before creating a snapshot."
-        )
+    # --------------------------------------------------------
+    # GENERATE SNAPSHOT ID
+    # --------------------------------------------------------
 
     snapshot_id = str(uuid.uuid4())
 
-    # Read the current source row count.
+    # --------------------------------------------------------
+    # READ SOURCE ROW COUNT
+    # --------------------------------------------------------
 
     total_records = get_table_row_count(source_table)
 
-    # Create independent snapshot storage.
+    # --------------------------------------------------------
+    # CREATE SNAPSHOT DATA TABLE
+    # --------------------------------------------------------
 
     snapshot_result = create_snapshot_data_table(
-        source_table,
-        snapshot_id,
-        dataset_id
+        source_table=source_table,
+        snapshot_id=snapshot_id,
+        dataset_id=resolved_dataset_id
     )
 
     snapshot_table = snapshot_result["snapshot_table"]
 
-    # Save schema history.
+    # --------------------------------------------------------
+    # SAVE SCHEMA HISTORY
+    # --------------------------------------------------------
 
     save_snapshot_schema(
-        snapshot_id,
-        source_table,
-        source_schema,
-        dataset_id
+        snapshot_id=snapshot_id,
+        source_table=source_table,
+        source_schema=source_schema,
+        dataset_id=resolved_dataset_id
     )
 
-    # Save central snapshot metadata.
+    # --------------------------------------------------------
+    # SAVE CENTRAL SNAPSHOT METADATA
+    # --------------------------------------------------------
 
     save_snapshot_metadata(
-        dataset_id=dataset_id,
+        dataset_id=resolved_dataset_id,
         snapshot_id=snapshot_id,
         source_table=source_table,
         snapshot_table=snapshot_table,
@@ -555,8 +713,16 @@ def save_bronze_snapshot(source_table):
         total_columns=len(source_schema)
     )
 
+    print(
+        f"[SNAPSHOT] Snapshot created: {snapshot_id}"
+    )
+
+    print(
+        f"[SNAPSHOT] Dataset ID: {resolved_dataset_id}"
+    )
+
     return {
-        "dataset_id": dataset_id,
+        "dataset_id": resolved_dataset_id,
         "source_table": source_table,
         "snapshot_table": snapshot_table,
         "snapshot_id": snapshot_id,
@@ -568,11 +734,26 @@ def save_bronze_snapshot(source_table):
     }
 
 
+
 # ============================================================
-# 9. GET SNAPSHOT HISTORY
+# 10. GET SNAPSHOT HISTORY
 # ============================================================
 
-def get_bronze_history(source_table=None):
+def get_bronze_history(source_table=None, dataset_id=None):
+    """
+    Retrieve snapshot history.
+
+    Preferred usage:
+        get_bronze_history(
+            source_table="my_table",
+            dataset_id="registered-dataset-uuid"
+        )
+
+    When dataset_id is supplied, history is filtered by BOTH
+    source_table and dataset_id.
+
+    The source-only option is retained for backward compatibility.
+    """
 
     create_history_table()
 
@@ -595,8 +776,32 @@ def get_bronze_history(source_table=None):
           AND snapshot_table IS NOT NULL
     """
 
-    if source_table:
+    if dataset_id:
 
+        if not source_table:
+            raise ValueError(
+                "source_table is required when dataset_id is supplied."
+            )
+
+        source_table = validate_source_table(source_table)
+
+        # Verify that this ID belongs to the requested source.
+        validate_dataset_identity(
+            source_table=source_table,
+            dataset_id=dataset_id
+        )
+
+        safe_dataset_id = escape_sql_string(dataset_id)
+        safe_source_table = escape_sql_string(source_table)
+
+        query += f"""
+            AND dataset_id = '{safe_dataset_id}'
+            AND source_table = '{safe_source_table}'
+        """
+
+    elif source_table:
+
+        # Backward-compatible source-only lookup.
         source_table = validate_source_table(source_table)
 
         safe_source_table = escape_sql_string(source_table)
@@ -630,7 +835,7 @@ def get_bronze_history(source_table=None):
 
 
 # ============================================================
-# 10. GET INFORMATION ABOUT ONE SNAPSHOT
+# 11. GET INFORMATION ABOUT ONE SNAPSHOT
 # ============================================================
 
 def get_snapshot_info(snapshot_id):
@@ -681,7 +886,7 @@ def get_snapshot_info(snapshot_id):
 
 
 # ============================================================
-# 11. VALIDATE TWO SNAPSHOTS BELONG TO SAME DATASET
+# 12. VALIDATE TWO SNAPSHOTS BELONG TO SAME DATASET
 # ============================================================
 
 def validate_same_table_snapshots(
@@ -712,7 +917,7 @@ def validate_same_table_snapshots(
 
 
 # ============================================================
-# 12. GET SNAPSHOT DATA
+# 13. GET SNAPSHOT DATA
 # ============================================================
 
 def get_snapshot_data(snapshot_id):
@@ -765,7 +970,7 @@ def get_snapshot_data(snapshot_id):
 
 
 # ============================================================
-# 13. UPDATE SNAPSHOT APPROVAL STATUS
+# 14. UPDATE SNAPSHOT APPROVAL STATUS
 # ============================================================
 
 def update_snapshot_approval(
@@ -798,8 +1003,6 @@ def update_snapshot_approval(
             f"Invalid approval status: {approval_status}"
         )
 
-    # Confirm that the snapshot exists.
-
     get_snapshot_info(snapshot_id)
 
     history = get_snapshot_table()
@@ -822,7 +1025,7 @@ def update_snapshot_approval(
 
 
 # ============================================================
-# 14. APPROVE SNAPSHOT
+# 15. APPROVE SNAPSHOT
 # ============================================================
 
 def approve_snapshot(snapshot_id):
@@ -833,35 +1036,44 @@ def approve_snapshot(snapshot_id):
     )
 
 
+
 # ============================================================
-# 15. GET LATEST TWO SNAPSHOTS
+# 16. GET LATEST TWO SNAPSHOTS
 # ============================================================
 
-def get_latest_snapshots(source_table=None):
+def get_latest_snapshots(source_table=None, dataset_id=None):
     """
-    Get the latest two snapshots for one dataset.
+    Get the latest two snapshots for one registered dataset.
 
     The previous snapshot must be APPROVED.
-    The latest snapshot can be pending approval.
+
+    Dataset ID is recommended and ensures that snapshots
+    from another dataset cannot be selected.
     """
 
-    if not source_table:
+    if not source_table or not dataset_id:
+
         return {
             "message": (
-                "Please specify a source_table "
-                "to retrieve its snapshot history."
+                "Both source_table and dataset_id are required "
+                "for dataset-specific snapshot retrieval."
             ),
             "snapshots": []
         }
 
     source_table = validate_source_table(source_table)
 
-    history = get_bronze_history(source_table)
+    # Retrieve only this dataset's snapshots.
+    history = get_bronze_history(
+        source_table=source_table,
+        dataset_id=dataset_id
+    )
 
     if not history:
 
         return {
-            "message": "No snapshots found for this table.",
+            "message": "No snapshots found for this dataset.",
+            "dataset_id": dataset_id,
             "snapshots": []
         }
 
@@ -880,6 +1092,7 @@ def get_latest_snapshots(source_table=None):
                 "No approved previous snapshot found. "
                 "Approve a snapshot before comparison."
             ),
+            "dataset_id": dataset_id,
             "latest_snapshot": latest_snapshot,
             "snapshots": history
         }
@@ -900,11 +1113,13 @@ def get_latest_snapshots(source_table=None):
                 "At least two snapshots are required, "
                 "including one approved previous snapshot."
             ),
+            "dataset_id": dataset_id,
             "latest_snapshot": latest_snapshot,
             "snapshots": history
         }
 
     return {
+        "dataset_id": dataset_id,
         "source_table": source_table,
         "previous_snapshot": previous_snapshot,
         "latest_snapshot": latest_snapshot

@@ -2,24 +2,17 @@
 import pandas as pd
 
 from pipeline.universal_reader import read_dataset
-
-from pipeline.ingestion import (
-    get_connection,
-    get_full_table_name,
-    get_table_schema
-)
+from pipeline.ingestion import get_dataset_info
+from pipeline.dataset_registry import get_dataset_by_source
 
 from agent.state import WorkflowState
 
 
 # ============================================================
-# 1. HELPER: GENERATE DATASET SCHEMA
+# 1. GENERATE SCHEMA FROM FILE DATAFRAME
 # ============================================================
 
 def generate_schema(df):
-    """
-    Generate column metadata from a Pandas DataFrame.
-    """
 
     schema = []
 
@@ -32,7 +25,6 @@ def generate_schema(df):
             .tolist()
         )
 
-        # Convert NumPy/Pandas values to Python values
         sample_values = [
             value.isoformat()
             if hasattr(value, "isoformat")
@@ -53,13 +45,43 @@ def generate_schema(df):
 
 
 # ============================================================
-# 2. READ FILE UPLOAD
+# 2. MAKE VALUES SERIALIZABLE
+# ============================================================
+
+def make_serializable(value):
+
+    if value is None:
+        return None
+
+    if isinstance(value, dict):
+        return {
+            str(key): make_serializable(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [
+            make_serializable(item)
+            for item in value
+        ]
+
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+
+    if hasattr(value, "item"):
+        return make_serializable(value.item())
+
+    if isinstance(value, (str, int, float, bool)):
+        return value
+
+    return str(value)
+
+
+# ============================================================
+# 3. INGEST LOCAL FILE
 # ============================================================
 
 def ingest_file(file_path):
-    """
-    Read an uploaded file using the existing universal reader.
-    """
 
     result = read_dataset(file_path)
 
@@ -67,6 +89,8 @@ def ingest_file(file_path):
 
     return {
         "data": df,
+        "data_ref": None,
+        "preview_records": [],
         "source_type": "FILE_UPLOAD",
         "source_name": result["file_name"],
         "file_path": file_path,
@@ -74,244 +98,183 @@ def ingest_file(file_path):
         "total_columns": result["total_columns"],
         "schema": generate_schema(df),
         "file_format": result["file_format"],
+        "profile_result": {},
+        "dataset_id": None,
         "status": "SUCCESS"
     }
 
 
 # ============================================================
-# 3. READ DATABRICKS TABLE USING BATCH PROCESSING
+# 4. INGEST DATABRICKS TABLE
 # ============================================================
 
 def ingest_databricks_table(
     table_name,
     catalog=None,
     schema=None,
-    batch_size=5000,
-    max_rows=None
+    preview_limit=5
 ):
-    """
-    Read a Databricks table in batches.
 
-    Parameters:
-        table_name: Databricks table name.
-        catalog: Databricks catalog name.
-        schema: Databricks schema name.
-        batch_size: Number of rows fetched per batch.
-        max_rows: Maximum rows to fetch.
-                  None means fetch the complete table.
-
-    Note:
-        Batching reduces the size of each fetch operation.
-        The final DataFrame still contains all fetched rows.
-    """
-
-    # --------------------------------------------------------
-    # VALIDATE INPUT PARAMETERS
-    # --------------------------------------------------------
-
-    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+    if not table_name:
         raise ValueError(
-            "batch_size must be a positive integer."
+            "Databricks table name was not provided."
         )
 
-    if max_rows is not None:
+    if (
+        not isinstance(preview_limit, int)
+        or isinstance(preview_limit, bool)
+        or not 1 <= preview_limit <= 100
+    ):
+        raise ValueError(
+            "preview_limit must be between 1 and 100."
+        )
 
-        if (
-            not isinstance(max_rows, int)
-            or isinstance(max_rows, bool)
-            or max_rows <= 0
-        ):
-            raise ValueError(
-                "max_rows must be a positive integer or None."
-            )
+    print(
+        "[INGESTION] Retrieving Databricks metadata..."
+    )
 
-    # --------------------------------------------------------
-    # GET FULL TABLE NAME
-    # --------------------------------------------------------
-
-    full_table_name = get_full_table_name(
+    profile = get_dataset_info(
         table_name=table_name,
         catalog=catalog,
         schema=schema
     )
 
-    connection = get_connection()
-
-    batches = []
-    columns = []
-
-    total_fetched = 0
-
-    try:
-
-        cursor = connection.cursor()
-
-        try:
-
-            # ------------------------------------------------
-            # BUILD SQL QUERY
-            # ------------------------------------------------
-
-            query = f"""
-                SELECT *
-                FROM {full_table_name}
-            """
-
-            if max_rows is not None:
-
-                query += f" LIMIT {max_rows}"
-
-            cursor.execute(query)
-
-            # ------------------------------------------------
-            # EXTRACT COLUMN NAMES
-            # ------------------------------------------------
-
-            if cursor.description is None:
-
-                raise ValueError(
-                    "Databricks query did not return columns."
-                )
-
-            columns = [
-                description[0]
-                for description in cursor.description
-            ]
-
-            # ------------------------------------------------
-            # FETCH DATA IN BATCHES
-            # ------------------------------------------------
-
-            while True:
-
-                rows = cursor.fetchmany(batch_size)
-
-                if not rows:
-                    break
-
-                batch_df = pd.DataFrame(
-                    rows,
-                    columns=columns
-                )
-
-                batches.append(batch_df)
-
-                total_fetched += len(rows)
-
-                print(
-                    f"[INGESTION] "
-                    f"Batch fetched: {len(rows)} rows | "
-                    f"Total fetched: {total_fetched}"
-                )
-
-        finally:
-
-            cursor.close()
-
-    finally:
-
-        connection.close()
-
     # --------------------------------------------------------
-    # COMBINE BATCHES INTO DATAFRAME
+    # SOURCE IDENTITY
     # --------------------------------------------------------
 
-    if batches:
+    source_name = table_name
 
-        df = pd.concat(
-            batches,
-            ignore_index=True
+    full_table_name = profile["table_name"]
+
+    # --------------------------------------------------------
+    # LOOK UP EXISTING DATASET REGISTRATION
+    # --------------------------------------------------------
+
+    print(
+        "[INGESTION] Looking up dataset registration..."
+    )
+
+    registered_dataset = get_dataset_by_source(
+        source_type="DATABRICKS_TABLE",
+        source_name=source_name
+    )
+
+    dataset_id = None
+
+    if registered_dataset:
+
+        dataset_id = registered_dataset["dataset_id"]
+
+        print(
+            f"[INGESTION] Existing dataset found: {dataset_id}"
         )
 
     else:
 
-        df = pd.DataFrame(
-            columns=columns
+        print(
+            "[INGESTION] Dataset is not registered yet."
         )
 
-    if len(df.columns) == 0:
-
-        raise ValueError(
-            "Databricks table contains no columns."
+        print(
+            "[INGESTION] Dataset Agent will handle registration."
         )
 
     # --------------------------------------------------------
-    # GET ORIGINAL DATABRICKS SCHEMA
+    # TABLE METADATA
     # --------------------------------------------------------
 
-    table_schema = get_table_schema(
-        table_name=table_name,
-        catalog=catalog,
-        schema=schema
-    )
+    total_rows = profile["total_rows"]
+
+    table_schema = profile["columns"]
+
+    preview_records = [
+        make_serializable(record)
+        for record in profile.get("sample_records", [])
+    ]
 
     # --------------------------------------------------------
-    # GENERATE DATAFRAME SCHEMA
+    # BUILD SCHEMA METADATA
     # --------------------------------------------------------
 
-    schema_metadata = generate_schema(df)
+    schema_metadata = []
 
-    # Preserve original Databricks data types
-    databricks_types = {
-        item["column_name"]: item["data_type"]
-        for item in table_schema
-    }
-
-    for column in schema_metadata:
+    for column in table_schema:
 
         column_name = column["column_name"]
 
-        if column_name in databricks_types:
+        sample_values = []
 
-            column["databricks_data_type"] = (
-                databricks_types[column_name]
-            )
+        for record in preview_records:
+
+            value = record.get(column_name)
+
+            if value is not None:
+                sample_values.append(value)
+
+            if len(sample_values) == 5:
+                break
+
+        schema_metadata.append({
+            "column_name": column_name,
+            "data_type": column["data_type"],
+            "nullable": None,
+            "sample_values": sample_values
+        })
 
     # --------------------------------------------------------
-    # RETURN INGESTION RESULT
+    # RETURN TABLE REFERENCE
     # --------------------------------------------------------
 
     return {
-        "data": df,
+
+        "data": None,
+
+        "data_ref": full_table_name,
+
+        "preview_records": preview_records,
 
         "source_type": "DATABRICKS_TABLE",
 
-        "source_name": full_table_name,
+        "source_name": source_name,
+
+        "dataset_id": dataset_id,
+
+        "file_path": None,
 
         "catalog": catalog,
 
         "schema_name": schema,
 
-        "table_name": table_name,
+        "table_name": source_name,
 
-        "total_rows": len(df),
+        "full_table_name": full_table_name,
 
-        "total_columns": len(df.columns),
+        "total_rows": total_rows,
+
+        "total_columns": profile["total_columns"],
 
         "schema": schema_metadata,
 
-        "batch_size": batch_size,
+        "file_format": None,
 
-        "max_rows": max_rows,
+        "profile_result": {
+            "table_name": full_table_name,
+            "total_rows": total_rows,
+            "total_columns": profile["total_columns"],
+            "columns": schema_metadata,
+            "sample_records": preview_records
+        },
 
         "status": "SUCCESS"
     }
 
 
 # ============================================================
-# 4. MAIN INGESTION AGENT
+# 5. MAIN INGESTION AGENT
 # ============================================================
 
 def ingestion_agent(state: WorkflowState) -> dict:
-    """
-    Main ingestion agent.
-
-    Supports:
-        1. FILE_UPLOAD
-        2. DATABRICKS_TABLE
-
-    Returns updated LangGraph workflow state.
-    """
 
     print("\n========================================")
     print("INGESTION AGENT STARTED")
@@ -321,7 +284,9 @@ def ingestion_agent(state: WorkflowState) -> dict:
 
         source_type = state.get("source_type")
 
-        print(f"[INGESTION] Source type: {source_type}")
+        print(
+            f"[INGESTION] Source type: {source_type}"
+        )
 
         # ----------------------------------------------------
         # FILE UPLOAD
@@ -335,14 +300,9 @@ def ingestion_agent(state: WorkflowState) -> dict:
             )
 
             if not file_path:
-
                 raise ValueError(
                     "File path was not provided."
                 )
-
-            print(
-                f"[INGESTION] Reading file: {file_path}"
-            )
 
             result = ingest_file(file_path)
 
@@ -355,30 +315,16 @@ def ingestion_agent(state: WorkflowState) -> dict:
             table_name = state.get("table_name")
 
             if not table_name:
-
                 raise ValueError(
                     "Databricks table name was not provided."
                 )
-
-            print(
-                f"[INGESTION] Reading Databricks table: "
-                f"{table_name}"
-            )
 
             result = ingest_databricks_table(
                 table_name=table_name,
                 catalog=state.get("catalog"),
                 schema=state.get("schema_name"),
-                batch_size=state.get(
-                    "batch_size",
-                    5000
-                ),
-                max_rows=state.get("max_rows")
+                preview_limit=5
             )
-
-        # ----------------------------------------------------
-        # INVALID SOURCE
-        # ----------------------------------------------------
 
         else:
 
@@ -388,13 +334,17 @@ def ingestion_agent(state: WorkflowState) -> dict:
             )
 
         # ----------------------------------------------------
-        # DISPLAY INGESTION SUMMARY
+        # DISPLAY SUMMARY
         # ----------------------------------------------------
 
         print("\n[INGESTION] INGESTION SUMMARY")
 
         print(
-            f"Source: {result['source_name']}"
+            f"Source identity: {result['source_name']}"
+        )
+
+        print(
+            f"Dataset ID: {result.get('dataset_id')}"
         )
 
         print(
@@ -406,18 +356,25 @@ def ingestion_agent(state: WorkflowState) -> dict:
         )
 
         print(
-            f"Status: {result['status']}"
+            f"Preview rows transferred: "
+            f"{len(result['preview_records'])}"
         )
 
+        if source_type == "DATABRICKS_TABLE":
+
+            print(
+                f"Physical table: {result['full_table_name']}"
+            )
+
+            print(
+                "[INGESTION] Complete table remains in Databricks."
+            )
+
         # ----------------------------------------------------
-        # UPDATE WORKFLOW STATE
+        # UPDATE LANGGRAPH STATE
         # ----------------------------------------------------
 
-        print(
-            "\n[INGESTION] Passing control to DATASET_AGENT"
-        )
-
-        return {
+        state_update = {
 
             "source_type": result["source_type"],
 
@@ -435,11 +392,17 @@ def ingestion_agent(state: WorkflowState) -> dict:
 
             "incoming_data": result["data"],
 
+            "data_ref": result["data_ref"],
+
+            "preview_records": result["preview_records"],
+
             "incoming_schema": result["schema"],
 
             "total_rows": result["total_rows"],
 
             "total_columns": result["total_columns"],
+
+            "profile_result": result["profile_result"],
 
             "ingestion_status": "SUCCESS",
 
@@ -452,6 +415,16 @@ def ingestion_agent(state: WorkflowState) -> dict:
             "errors": state.get("errors", [])
 
         }
+
+        # ----------------------------------------------------
+        # PASS DATASET ID ONLY WHEN IT EXISTS
+        # ----------------------------------------------------
+
+        if result.get("dataset_id"):
+
+            state_update["dataset_id"] = result["dataset_id"]
+
+        return state_update
 
     except Exception as error:
 
@@ -471,7 +444,7 @@ def ingestion_agent(state: WorkflowState) -> dict:
 
             "current_agent": "INGESTION_AGENT",
 
-            "next_agent": "",
+            "next_agent": None,
 
             "workflow_status": "FAILED",
 

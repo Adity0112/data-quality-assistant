@@ -13,6 +13,14 @@ from pipeline.schema_check import (
     normalize_data_type
 )
 
+from pipeline.ingestion import (
+    execute_query
+)
+
+from pipeline.null_duplicate_check import (
+    get_snapshot_data_table
+)
+
 
 # ========================================================
 # 1. COMPARE DATA TYPES BETWEEN TWO DATABRICKS SNAPSHOTS
@@ -33,7 +41,6 @@ def check_data_types(previous_snapshot_id, current_snapshot_id):
             "Please provide two different snapshot IDs."
         )
 
-    # Ensure both snapshots belong to the same source table
     snapshot_info = validate_same_table_snapshots(
         previous_snapshot_id,
         current_snapshot_id
@@ -98,16 +105,12 @@ def check_data_types(previous_snapshot_id, current_snapshot_id):
 
     return {
         "source_table": snapshot_info["source_table"],
-
         "previous_snapshot_id": previous_snapshot_id,
         "current_snapshot_id": current_snapshot_id,
-
         "added_columns": added_columns,
         "removed_columns": removed_columns,
-
         "changed_data_types": changed_data_types,
         "unchanged_data_types": unchanged_data_types,
-
         "has_schema_changes": has_schema_changes,
         "has_datatype_changes": (
             has_schema_changes or has_type_changes
@@ -137,7 +140,6 @@ def run_datatype_check(
 
 def validate_value(value, expected_type):
 
-    # Null values are counted separately
     if pd.isna(value):
         return {
             "valid": True,
@@ -149,7 +151,7 @@ def validate_value(value, expected_type):
 
     expected_type = str(
         normalize_data_type(expected_type)
-    ).lower()
+    ).lower().strip()
 
     if value == "":
         return {
@@ -162,7 +164,7 @@ def validate_value(value, expected_type):
 
     if any(
         x in expected_type
-        for x in ["int", "long", "short"]
+        for x in ["int", "long", "short", "byte"]
     ):
 
         try:
@@ -195,9 +197,10 @@ def validate_value(value, expected_type):
         try:
             number = float(value)
 
-            if not pd.notna(number) or number in [
-                float("inf"), float("-inf")
-            ]:
+            if (
+                not pd.notna(number)
+                or number in [float("inf"), float("-inf")]
+            ):
                 raise ValueError
 
             return {
@@ -221,7 +224,6 @@ def validate_value(value, expected_type):
         or "timestamp" in expected_type
     ):
 
-        # Ambiguous formats must not be guessed
         if re.match(
             r"^\d{1,2}[/-]\d{1,2}[/-]\d{4}$",
             value
@@ -310,7 +312,7 @@ def validate_value(value, expected_type):
 
 
 # ========================================================
-# 4. VALIDATE ALL VALUES IN A COLUMN
+# 4. VALIDATE ALL VALUES IN A PANDAS COLUMN
 # ========================================================
 
 def validate_column_values(series, expected_type):
@@ -352,15 +354,12 @@ def validate_column_values(series, expected_type):
             })
 
     if review_count > 0:
-
         status = "REVIEW_REQUIRED"
 
     elif invalid_count > 0:
-
         status = "ISSUES_FOUND"
 
     else:
-
         status = "PASSED"
 
     return {
@@ -376,7 +375,7 @@ def validate_column_values(series, expected_type):
 
 
 # ========================================================
-# 5. VALIDATE DATA TYPES FOR THE COMPLETE DATASET
+# 5. VALIDATE COMPLETE PANDAS DATASET
 # ========================================================
 
 def validate_dataset_values(
@@ -411,7 +410,6 @@ def validate_dataset_values(
             "Previous approved schema is required"
         )
 
-    # Prepare previous approved schema
     previous_schema = {}
 
     for item in approved_schema:
@@ -519,12 +517,17 @@ def validate_dataset_values(
         result["previous_column"] = previous_name
         result["mapping_status"] = mapping["status"]
 
-        # Limit returned samples, not the actual validation
         result["invalid_values"] = (
             result["invalid_values"][:max_invalid_samples]
         )
 
         column_results[incoming_name] = result
+
+    if not column_results:
+        raise ValueError(
+            "No confirmed column mappings are available "
+            "for value validation."
+        )
 
     total_valid = sum(
         item["valid_count"]
@@ -547,6 +550,543 @@ def validate_dataset_values(
     )
 
     if total_review > 0:
+        overall_status = "REVIEW_REQUIRED"
+
+    elif total_invalid > 0:
+        overall_status = "ISSUES_FOUND"
+
+    else:
+        overall_status = "PASSED"
+
+    return {
+        "dataset_id": mapping_result.get("dataset_id"),
+        "validation_engine": "PANDAS",
+        "status": overall_status,
+        "total_columns_validated": len(column_results),
+        "total_valid_values": total_valid,
+        "total_invalid_values": total_invalid,
+        "total_null_values": total_nulls,
+        "total_review_required": total_review,
+        "column_results": column_results,
+        "message": "Pandas data value validation completed"
+    }
+
+
+# ========================================================
+# 6. SQL HELPERS FOR DATABRICKS VALIDATION
+# ========================================================
+
+def quote_sql_column(column_name):
+    """Safely quote a Databricks column name."""
+
+    if not isinstance(column_name, str) or not column_name:
+        raise ValueError("Invalid column name.")
+
+    return f"`{column_name.replace('`', '``')}`"
+
+
+def escape_sql_value(value):
+    """Escape a SQL string literal."""
+
+    return str(value).replace("'", "''")
+
+
+def get_sql_validation_rule(column_name, expected_type):
+    """
+    Build SQL conditions for validating a column.
+
+    Returns:
+        invalid_condition
+        review_condition
+        unsupported_reason
+
+    This function tests values. It never modifies them.
+    """
+
+    column = quote_sql_column(column_name)
+
+    normalized_type = str(
+        normalize_data_type(expected_type)
+    ).lower().strip()
+
+    value = f"TRIM(CAST({column} AS STRING))"
+
+    empty_condition = f"{value} = ''"
+
+    # ---------------- INTEGER TYPES ----------------
+
+    integer_types = {
+        "int": "INT",
+        "integer": "INT",
+        "bigint": "BIGINT",
+        "long": "BIGINT",
+        "smallint": "SMALLINT",
+        "short": "SMALLINT",
+        "tinyint": "TINYINT",
+        "byte": "TINYINT"
+    }
+
+    if normalized_type in integer_types:
+
+        target_type = integer_types[normalized_type]
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"TRY_CAST({value} AS {target_type}) IS NULL)"
+        )
+
+        return invalid, "FALSE", None
+
+    # ---------------- FLOAT / DOUBLE ----------------
+
+    if normalized_type in {"float", "double", "real"}:
+
+        target_type = (
+            "FLOAT"
+            if normalized_type in {"float", "real"}
+            else "DOUBLE"
+        )
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"TRY_CAST({value} AS {target_type}) IS NULL)"
+        )
+
+        return invalid, "FALSE", None
+
+    # ---------------- DECIMAL ----------------
+
+    decimal_match = re.fullmatch(
+        r"decimal(?:\s*\(\s*(\d+)\s*,\s*(\d+)\s*\))?",
+        normalized_type
+    )
+
+    if decimal_match:
+
+        if decimal_match.group(1):
+
+            precision = int(decimal_match.group(1))
+            scale = int(decimal_match.group(2))
+
+            if not (
+                1 <= precision <= 38
+                and 0 <= scale <= precision
+            ):
+                return (
+                    None,
+                    None,
+                    "Unsupported decimal precision or scale."
+                )
+
+            target_type = f"DECIMAL({precision},{scale})"
+
+        else:
+
+            target_type = "DECIMAL(38,18)"
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"TRY_CAST({value} AS {target_type}) IS NULL)"
+        )
+
+        return invalid, "FALSE", None
+
+    # ---------------- DATE ----------------
+
+    if normalized_type == "date":
+
+        ambiguous = (
+            f"{value} RLIKE "
+            "'^[0-9]{1,2}[/-][0-9]{1,2}[/-][0-9]{4}$'"
+        )
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"({ambiguous}) OR "
+            f"TRY_CAST({value} AS DATE) IS NULL)"
+        )
+
+        return invalid, ambiguous, None
+
+    # ---------------- TIMESTAMP ----------------
+
+    if "timestamp" in normalized_type:
+
+        ambiguous = (
+            f"{value} RLIKE "
+            "'^[0-9]{1,2}[/-][0-9]{1,2}[/-][0-9]{4}$'"
+        )
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"({ambiguous}) OR "
+            f"TRY_CAST({value} AS TIMESTAMP) IS NULL)"
+        )
+
+        return invalid, ambiguous, None
+
+    # ---------------- BOOLEAN ----------------
+
+    if normalized_type in {"boolean", "bool"}:
+
+        invalid = (
+            f"({empty_condition} OR "
+            f"LOWER({value}) NOT IN "
+            "('true', 'false', '1', '0', 'yes', 'no'))"
+        )
+
+        return invalid, "FALSE", None
+
+    # ---------------- STRING ----------------
+
+    if any(
+        item in normalized_type
+        for item in ["string", "varchar", "char"]
+    ):
+
+        return empty_condition, "FALSE", None
+
+    return (
+        None,
+        None,
+        f"Unsupported approved data type: {expected_type}"
+    )
+
+
+# ========================================================
+# 7. DATABRICKS SQL-BASED SNAPSHOT VALUE VALIDATION
+# ========================================================
+
+def validate_snapshot_values_sql(
+    previous_snapshot_id,
+    current_snapshot_id,
+    mapping_result,
+    max_invalid_samples=20
+):
+    """
+    Validate every row of a Databricks snapshot using SQL.
+
+    Previous snapshot:
+        Provides the approved schema and expected types.
+
+    Current snapshot:
+        Provides the values being validated.
+
+    Only aggregate counts and limited invalid examples
+    are returned to local Python.
+
+    The original snapshot is never modified.
+    """
+
+    previous_snapshot_id = validate_snapshot_id(
+        previous_snapshot_id
+    )
+
+    current_snapshot_id = validate_snapshot_id(
+        current_snapshot_id
+    )
+
+    if previous_snapshot_id == current_snapshot_id:
+        raise ValueError(
+            "Previous and current snapshot IDs must be different."
+        )
+
+    if not isinstance(mapping_result, dict):
+        raise TypeError(
+            "Mapping result must be a dictionary."
+        )
+
+    if max_invalid_samples < 0:
+        raise ValueError(
+            "max_invalid_samples cannot be negative."
+        )
+
+    validate_same_table_snapshots(
+        previous_snapshot_id,
+        current_snapshot_id
+    )
+
+    # Read schema metadata only, not dataset rows.
+    previous_schema = get_snapshot_schema(
+        previous_snapshot_id
+    )
+
+    current_schema = get_snapshot_schema(
+        current_snapshot_id
+    )
+
+    # Resolve the physical Delta table for the current snapshot.
+    current_table = get_snapshot_data_table(
+        current_snapshot_id
+    )
+
+    mappings = mapping_result.get("mappings", [])
+
+    if not isinstance(mappings, list):
+        raise ValueError(
+            "Mappings must be a list."
+        )
+
+    confirmed_statuses = {
+        "AUTO_MATCH",
+        "PREVIOUSLY_APPROVED"
+    }
+
+    used_incoming = set()
+    used_previous = set()
+
+    column_results = {}
+    unsupported_columns = []
+
+    total_valid = 0
+    total_invalid = 0
+    total_nulls = 0
+    total_review = 0
+
+    snapshot_filter = (
+        f"snapshot_id = '{escape_sql_value(current_snapshot_id)}'"
+    )
+
+    # Count rows once before validating individual columns.
+    row_count_query = f"""
+        SELECT COUNT(*)
+        FROM {current_table}
+        WHERE {snapshot_filter}
+    """
+
+    row_count_rows = execute_query(row_count_query)
+
+    if not row_count_rows or not row_count_rows[0]:
+        raise ValueError(
+            "Unable to read current snapshot row count."
+        )
+
+    snapshot_total_rows = row_count_rows[0][0] or 0
+
+    if snapshot_total_rows == 0:
+        raise ValueError(
+            f"Current snapshot contains no records: "
+            f"{current_snapshot_id}"
+        )
+
+    confirmed_mappings = [
+        mapping
+        for mapping in mappings
+        if isinstance(mapping, dict)
+        and mapping.get("status") in confirmed_statuses
+    ]
+
+    if not confirmed_mappings:
+        raise ValueError(
+            "No confirmed column mappings are available "
+            "for Databricks value validation."
+        )
+
+    for mapping in confirmed_mappings:
+
+        incoming_name = mapping.get("incoming_column")
+        previous_name = mapping.get("previous_column")
+
+        if not incoming_name or not previous_name:
+            raise ValueError(
+                "Confirmed mapping is missing a column name."
+            )
+
+        if incoming_name in used_incoming:
+            raise ValueError(
+                f"Incoming column mapped more than once: "
+                f"{incoming_name}"
+            )
+
+        if previous_name in used_previous:
+            raise ValueError(
+                f"Approved column mapped more than once: "
+                f"{previous_name}"
+            )
+
+        if incoming_name not in current_schema:
+            raise ValueError(
+                f"Column not found in current snapshot: "
+                f"{incoming_name}"
+            )
+
+        if previous_name not in previous_schema:
+            raise ValueError(
+                f"Column not found in approved snapshot: "
+                f"{previous_name}"
+            )
+
+        used_incoming.add(incoming_name)
+        used_previous.add(previous_name)
+
+        expected_type = previous_schema[previous_name]
+
+        (
+            invalid_condition,
+            review_condition,
+            unsupported_reason
+        ) = get_sql_validation_rule(
+            incoming_name,
+            expected_type
+        )
+
+        if unsupported_reason:
+
+            unsupported_columns.append(incoming_name)
+
+            column_results[incoming_name] = {
+                "previous_column": previous_name,
+                "expected_type": expected_type,
+                "status": "REVIEW_REQUIRED",
+                "message": unsupported_reason,
+                "total_rows": snapshot_total_rows,
+                "valid_count": None,
+                "invalid_count": None,
+                "null_count": None,
+                "review_required_count": None,
+                "invalid_values": []
+            }
+
+            continue
+
+        column = quote_sql_column(incoming_name)
+
+        # Full-column validation happens inside Databricks.
+        aggregate_query = f"""
+            SELECT
+                COUNT(*) AS total_rows,
+
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN {column} IS NULL THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS null_count,
+
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN {invalid_condition} THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS invalid_count,
+
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN ({review_condition})
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS review_count
+
+            FROM {current_table}
+
+            WHERE {snapshot_filter}
+        """
+
+        rows = execute_query(aggregate_query)
+
+        if not rows:
+            raise ValueError(
+                f"Unable to validate column: {incoming_name}"
+            )
+
+        total_rows = rows[0][0] or 0
+        null_count = rows[0][1] or 0
+        invalid_count = rows[0][2] or 0
+        review_count = rows[0][3] or 0
+
+        # Review count must only include non-null values
+        # that were classified as invalid.
+        if review_count > invalid_count:
+            review_count = invalid_count
+
+        valid_count = (
+            total_rows - null_count - invalid_count
+        )
+
+        # Retrieve no more than max_invalid_samples examples.
+        invalid_samples = []
+
+        if invalid_count > 0 and max_invalid_samples > 0:
+
+            sample_query = f"""
+                SELECT
+                    CAST(row_id AS STRING) AS sample_row_id,
+                    CAST({column} AS STRING) AS invalid_value,
+
+                    CASE
+                        WHEN ({review_condition})
+                        THEN
+                            'Ambiguous date format; '
+                            'analyst confirmation required'
+
+                        WHEN TRIM(CAST({column} AS STRING)) = ''
+                        THEN 'Empty string'
+
+                        ELSE
+                            'Value does not match approved data type'
+                    END AS reason
+
+                FROM {current_table}
+
+                WHERE {snapshot_filter}
+                  AND {column} IS NOT NULL
+                  AND ({invalid_condition})
+
+                LIMIT {int(max_invalid_samples)}
+            """
+
+            sample_rows = execute_query(sample_query)
+
+            for sample in sample_rows:
+
+                invalid_samples.append({
+                    "sample_row_id": sample[0],
+                    "value": sample[1],
+                    "reason": sample[2],
+                    "review_required": (
+                        "Ambiguous date format"
+                        in str(sample[2])
+                    )
+                })
+
+        if review_count > 0:
+            column_status = "REVIEW_REQUIRED"
+
+        elif invalid_count > 0:
+            column_status = "ISSUES_FOUND"
+
+        else:
+            column_status = "PASSED"
+
+        column_results[incoming_name] = {
+            "previous_column": previous_name,
+            "mapping_status": mapping["status"],
+            "expected_type": expected_type,
+            "total_rows": total_rows,
+            "valid_count": valid_count,
+            "invalid_count": invalid_count,
+            "null_count": null_count,
+            "review_required_count": review_count,
+            "invalid_values": invalid_samples,
+            "status": column_status
+        }
+
+        total_valid += valid_count
+        total_invalid += invalid_count
+        total_nulls += null_count
+        total_review += review_count
+
+    if total_review > 0 or unsupported_columns:
 
         overall_status = "REVIEW_REQUIRED"
 
@@ -559,13 +1099,20 @@ def validate_dataset_values(
         overall_status = "PASSED"
 
     return {
-        "dataset_id": mapping_result.get("dataset_id"),
+        "previous_snapshot_id": previous_snapshot_id,
+        "current_snapshot_id": current_snapshot_id,
+        "validation_engine": "DATABRICKS_SQL",
         "status": overall_status,
+        "total_rows_checked": snapshot_total_rows,
         "total_columns_validated": len(column_results),
         "total_valid_values": total_valid,
         "total_invalid_values": total_invalid,
         "total_null_values": total_nulls,
         "total_review_required": total_review,
+        "unsupported_columns": unsupported_columns,
         "column_results": column_results,
-        "message": "Data type value validation completed"
+        "message": (
+            "Databricks SQL value validation completed. "
+            "The full dataset remained inside Databricks."
+        )
     }

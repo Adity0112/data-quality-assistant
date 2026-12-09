@@ -36,12 +36,14 @@ class SchemaColumn(BaseModel):
 
 class AgentFinding(BaseModel):
     check_name: str
+
     status: Literal[
         "PASSED",
         "FAILED",
         "WARNING",
         "REVIEW_REQUIRED"
     ]
+
     message: str = ""
     details: dict[str, Any] = Field(default_factory=dict)
 
@@ -51,11 +53,31 @@ class AgentFinding(BaseModel):
 # ============================================================
 
 class ApprovalRequest(BaseModel):
+
     required: bool = False
+
     approval_type: Optional[str] = None
+
+    reason_code: Optional[str] = None
+
     message: str = ""
+
     options: list[Any] = Field(default_factory=list)
+
     selected_option: Optional[Any] = None
+
+    # Additional information for business-key approval
+    candidate_columns: list[str] = Field(default_factory=list)
+
+    recommended_key: list[str] = Field(default_factory=list)
+
+    approved_key: list[str] = Field(default_factory=list)
+
+    analyst_approval_required: bool = False
+
+    llm_recommendation_required: bool = False
+
+    details: dict[str, Any] = Field(default_factory=dict)
 
     status: Literal[
         "PENDING",
@@ -179,7 +201,17 @@ class WorkflowState(TypedDict, total=False):
     # VERSION COMPARISON
     # --------------------------------------------------------
 
+    # Analyst-approved business key
     approved_business_key: list[str]
+
+    # Possible business-key columns identified by Python
+    business_key_candidates: list[str]
+
+    # Future LLM recommendation
+    business_key_recommendation: dict[str, Any]
+
+    # Analyst's approval/rejection decision
+    business_key_approval_decision: dict[str, Any]
 
     comparison_results: dict[str, Any]
 
@@ -216,6 +248,10 @@ class WorkflowState(TypedDict, total=False):
 
     approval_message: str
 
+    # Current active approval request
+    approval_request: dict[str, Any]
+
+    # Historical or multiple approval requests
     approval_requests: list[ApprovalRequest]
 
 

@@ -1,4 +1,7 @@
 
+import hashlib
+import json
+
 from agent.state import WorkflowState
 from pipeline.issue_manager import insert_approved_issues
 
@@ -9,7 +12,9 @@ from pipeline.issue_manager import insert_approved_issues
 
 def determine_severity(finding):
 
-    status = str(finding.get("status", "")).upper()
+    status = str(
+        finding.get("status", "")
+    ).upper()
 
     check_name = str(
         finding.get("check_name", "")
@@ -46,6 +51,7 @@ def generate_recommendation(finding):
     ).upper()
 
     recommendations = {
+
         "NULL_CHECK": (
             "Review missing values and determine whether "
             "they should be corrected or explicitly allowed."
@@ -172,7 +178,32 @@ def prepare_issue_records(state):
 
 
 # ============================================================
-# 4. MAIN ISSUE AGENT
+# 4. GENERATE ISSUE RECORD FINGERPRINT
+# ============================================================
+
+def generate_issue_records_fingerprint(issue_records):
+    """
+    Creates a fingerprint for the exact issue records
+    presented to the analyst.
+
+    If any record changes after approval, the fingerprint
+    will also change and insertion will be rejected.
+    """
+
+    normalized_records = json.dumps(
+        issue_records,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str
+    )
+
+    return hashlib.sha256(
+        normalized_records.encode("utf-8")
+    ).hexdigest()
+
+
+# ============================================================
+# 5. MAIN ISSUE AGENT
 # ============================================================
 
 def issue_agent(state: WorkflowState) -> dict:
@@ -193,49 +224,108 @@ def issue_agent(state: WorkflowState) -> dict:
             )
 
         # ----------------------------------------------------
-        # STEP 2: PREPARE ISSUES
+        # STEP 2: CHECK WHETHER THIS IS AN APPROVED RESUMPTION
         # ----------------------------------------------------
 
-        issue_records = prepare_issue_records(state)
+        is_approved_resumption = (
+            state.get("issue_insertion_approved") is True
+            and state.get("approval_type") == "ISSUE_INSERTION"
+            and state.get("approval_status") == "APPROVED"
+        )
 
-        if not issue_records:
+        if is_approved_resumption:
+
+            # Reuse exactly the records previously shown
+            # to the analyst. Do not regenerate them.
+            issue_records = state.get("issue_records") or []
+
+            if not issue_records:
+
+                raise ValueError(
+                    "Approved issue records are missing from "
+                    "workflow state."
+                )
+
+            # Verify the records have not changed.
+            stored_fingerprint = state.get(
+                "issue_records_fingerprint"
+            )
+
+            if not stored_fingerprint:
+
+                raise ValueError(
+                    "Issue approval fingerprint is missing. "
+                    "The approved records cannot be verified."
+                )
+
+            current_fingerprint = (
+                generate_issue_records_fingerprint(
+                    issue_records
+                )
+            )
+
+            if current_fingerprint != stored_fingerprint:
+
+                raise PermissionError(
+                    "Issue records changed after analyst approval. "
+                    "Insertion has been blocked. "
+                    "The records must be reviewed and approved again."
+                )
+
+        else:
+
+            # ------------------------------------------------
+            # STEP 3: PREPARE RECORDS FOR FIRST REVIEW
+            # ------------------------------------------------
+
+            issue_records = prepare_issue_records(state)
+
+            if not issue_records:
+
+                return {
+
+                    "issue_records": [],
+
+                    "issue_records_fingerprint": None,
+
+                    "issue_insertion_approved": False,
+
+                    "issue_insertion_status": "NO_ISSUES",
+
+                    "approval_required": False,
+
+                    "approval_type": None,
+
+                    "approval_status": "NOT_REQUIRED",
+
+                    "approval_message": (
+                        "No actionable findings were identified. "
+                        "No issue records need to be inserted."
+                    ),
+
+                    "current_agent": "ISSUE_AGENT",
+
+                    "next_agent": "SUPERVISOR",
+
+                    "workflow_status": "COMPLETED"
+                }
+
+            # Generate fingerprint before showing records.
+            fingerprint = (
+                generate_issue_records_fingerprint(
+                    issue_records
+                )
+            )
+
+            # -----------------------------------------------
+            # STEP 4: REQUEST ANALYST APPROVAL
+            # -----------------------------------------------
 
             return {
-                "issue_records": [],
 
-                "issue_insertion_approved": False,
-
-                "issue_insertion_status": "NO_ISSUES",
-
-                "approval_required": False,
-
-                "approval_type": None,
-
-                "approval_status": "NOT_REQUIRED",
-
-                "approval_message": (
-                    "No actionable findings were identified. "
-                    "No issue records need to be inserted."
-                ),
-
-                "current_agent": "ISSUE_AGENT",
-
-                "next_agent": "SUPERVISOR",
-
-                "workflow_status": "COMPLETED"
-            }
-
-        # ----------------------------------------------------
-        # STEP 3: WAIT FOR ANALYST APPROVAL
-        # ----------------------------------------------------
-
-        # Never insert issues automatically.
-        # The analyst must approve them explicitly.
-
-        if state.get("issue_insertion_approved") is not True:
-
-            return {
                 "issue_records": issue_records,
+
+                "issue_records_fingerprint": fingerprint,
 
                 "issue_insertion_approved": False,
 
@@ -261,8 +351,14 @@ def issue_agent(state: WorkflowState) -> dict:
             }
 
         # ----------------------------------------------------
-        # STEP 4: VERIFY ANALYST APPROVAL
+        # STEP 5: VERIFY EXPLICIT ANALYST APPROVAL
         # ----------------------------------------------------
+
+        if state.get("issue_insertion_approved") is not True:
+
+            raise PermissionError(
+                "Explicit issue insertion approval is required."
+            )
 
         if state.get("approval_type") != "ISSUE_INSERTION":
 
@@ -273,33 +369,45 @@ def issue_agent(state: WorkflowState) -> dict:
         if state.get("approval_status") != "APPROVED":
 
             raise PermissionError(
-                "Explicit analyst approval is required."
+                "Analyst approval status must be APPROVED."
             )
 
         approved_by = state.get("approved_by")
 
-        if not approved_by:
+        if not approved_by or not str(approved_by).strip():
 
             raise ValueError(
                 "Analyst identity is required."
             )
 
         # ----------------------------------------------------
-        # STEP 5: INSERT APPROVED ISSUES
+        # STEP 6: INSERT THE APPROVED RECORDS
         # ----------------------------------------------------
 
         insertion_result = insert_approved_issues(
+
             issue_records=issue_records,
+
             analyst_approved=True,
+
             approved_by=approved_by
         )
 
+        if insertion_result.get("status") != "SUCCESS":
+
+            raise RuntimeError(
+                "Databricks did not confirm successful issue insertion."
+            )
+
         # ----------------------------------------------------
-        # STEP 6: UPDATE WORKFLOW STATE
+        # STEP 7: UPDATE WORKFLOW STATE
         # ----------------------------------------------------
 
         return {
+
             "issue_records": issue_records,
+
+            "issue_records_fingerprint": stored_fingerprint,
 
             "issue_insertion_approved": True,
 
@@ -314,8 +422,8 @@ def issue_agent(state: WorkflowState) -> dict:
             "approval_status": "APPROVED",
 
             "approval_message": (
-                "Analyst approved the issue records. "
-                "Databricks insertion completed."
+                "The analyst-approved issue records were processed "
+                "successfully by Databricks."
             ),
 
             "current_agent": "ISSUE_AGENT",
@@ -328,6 +436,7 @@ def issue_agent(state: WorkflowState) -> dict:
     except Exception as error:
 
         return {
+
             "issue_insertion_status": "FAILED",
 
             "issue_insertion_result": {
