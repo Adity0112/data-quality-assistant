@@ -1685,9 +1685,9 @@ SOURCE_TYPE = "DATABRICKS_TABLE"
 
 SOURCE_TABLE = "aa_dataset_tickets_multi_lang_5_2_50_version"
 
-# Your copied table is in aditya.newfile
-CATALOG = "aditya"
-SCHEMA = "newfile"
+# Your copied table is in dragonball.vegeta
+CATALOG = "dragonball"
+SCHEMA = "vegeta"
 
 REPORT_FOLDER = Path("reports")
 

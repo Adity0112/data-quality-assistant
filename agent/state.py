@@ -112,6 +112,14 @@ class WorkflowState(TypedDict, total=False):
     source_name: str
     file_path: Optional[str]
 
+    # Dataset identification by schema similarity.
+    assigned_dataset_id: Optional[str]
+    schema_candidates: list[dict[str, Any]]
+    candidate_search_error: Optional[str]
+    similarity_threshold: float
+    staged_table_name: Optional[str]
+    selected_similarity: Optional[float]
+
     catalog: Optional[str]
     schema_name: Optional[str]
     table_name: Optional[str]

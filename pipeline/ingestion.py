@@ -71,7 +71,7 @@ def get_full_table_name(
 
     Examples:
         get_full_table_name("sales_data")
-        -> `aditya`.`newfile`.`sales_data`
+        -> `dragonball`.`vegeta`.`sales_data`
 
         get_full_table_name(
             "sales_data",
@@ -183,7 +183,7 @@ def get_available_tables(
     """
     Discover tables dynamically.
 
-    By default, discovers tables in aditya.newfile.
+    By default, discovers tables in dragonball.vegeta.
     """
 
     catalog = catalog or catalog_name

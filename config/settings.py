@@ -26,8 +26,8 @@ databricks_token = os.getenv("DATABRICKS_TOKEN")
 # 3. DATABASE CONFIGURATION
 # ============================================================
 
-catalog_name = os.getenv("CATALOG_NAME", "workspace")
-schema_name = os.getenv("SCHEMA_NAME", "default")
+catalog_name = os.getenv("CATALOG_NAME", "dragonball")
+schema_name = os.getenv("SCHEMA_NAME", "vegeta")
 
 DATABASE_NAMESPACE = f"{catalog_name}.{schema_name}"
 
@@ -69,6 +69,42 @@ issue_table = os.getenv(
 report_dependency_table = os.getenv(
     "REPORT_DEPENDENCY_TABLE",
     "report_dependencies"
+)
+
+
+dataset_sources_table = os.getenv(
+    "DATASET_SOURCES_TABLE",
+    "dataset_sources"
+)
+
+
+# ============================================================
+# 5B. DATASET IDENTIFICATION AND LOCAL MEMORY LIMITS
+# ============================================================
+
+# Minimum schema similarity (0.0 - 1.0) for a registered dataset
+# to be offered to the analyst as a candidate. 0.20 = 20%.
+# A candidate is only a suggestion. The analyst must approve it.
+SCHEMA_SIMILARITY_THRESHOLD = float(
+    os.getenv("SCHEMA_SIMILARITY_THRESHOLD", "0.20")
+)
+
+# Column-name fuzzy match cut-off used to detect renamed columns
+# while measuring similarity.
+COLUMN_NAME_MATCH_CUTOFF = float(
+    os.getenv("COLUMN_NAME_MATCH_CUTOFF", "0.80")
+)
+
+# Local files are streamed into Databricks in chunks of this size.
+# Only one chunk is ever held in local RAM.
+FILE_LOAD_CHUNK_ROWS = int(
+    os.getenv("FILE_LOAD_CHUNK_ROWS", "2000")
+)
+
+# Maximum rows of a Databricks table that may ever be pulled to the
+# local machine (previews and samples only).
+MAX_LOCAL_PREVIEW_ROWS = int(
+    os.getenv("MAX_LOCAL_PREVIEW_ROWS", "100")
 )
 
 

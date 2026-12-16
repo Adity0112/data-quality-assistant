@@ -9,6 +9,7 @@ from pipeline.ingestion import (
 
 from config.settings import (
     dataset_registry_table,
+    dataset_sources_table,
     catalog_name,
     schema_name
 )
@@ -59,12 +60,12 @@ def normalize_databricks_source_name(source_name):
     Examples:
 
         aa_dataset
-        aditya.newfile.aa_dataset
-        `aditya`.`newfile`.`aa_dataset`
+        dragonball.vegeta.aa_dataset
+        `dragonball`.`vegeta`.`aa_dataset`
 
     All become:
 
-        aditya.newfile.aa_dataset
+        dragonball.vegeta.aa_dataset
 
     One-part names use the configured catalog and schema.
     Two-part names use the configured catalog.
@@ -470,7 +471,13 @@ def get_dataset_by_source(
             matching_datasets.append(item)
 
     if not matching_datasets:
-        return None
+
+        # Fall back to sources the analyst assigned to an
+        # existing dataset (see assign_source_to_dataset).
+        return get_dataset_by_assigned_source(
+            source_type,
+            normalized_source
+        )
 
     # Preserve the oldest registration and its snapshot history.
     matching_datasets.sort(
@@ -502,3 +509,125 @@ def get_all_datasets():
 def is_dataset_registered(dataset_id):
 
     return get_dataset(dataset_id) is not None
+
+
+# ============================================================
+# 14. ADDITIONAL SOURCES ASSIGNED TO AN EXISTING DATASET
+# ============================================================
+# A dataset registered from one table can later receive new
+# versions from other tables or files. When the analyst approves
+# such an assignment, the new source is stored here so the next
+# run identifies it exactly (no repeat approval needed).
+
+def get_sources_table():
+
+    return get_full_table_name(dataset_sources_table)
+
+
+def create_sources_table():
+
+    execute_query(f"""
+        CREATE TABLE IF NOT EXISTS {get_sources_table()} (
+
+            dataset_id STRING,
+            source_type STRING,
+            source_name STRING,
+            assigned_by STRING,
+            similarity_score DOUBLE,
+            assigned_at STRING
+
+        )
+        USING DELTA
+    """)
+
+    return {"status": "SUCCESS", "table_name": get_sources_table()}
+
+
+def assign_source_to_dataset(
+    dataset_id,
+    source_type,
+    source_name,
+    assigned_by,
+    similarity_score=None
+):
+    """
+    Link a new source to an existing dataset.
+
+    Call this ONLY after explicit analyst approval.
+    """
+
+    if not assigned_by or not str(assigned_by).strip():
+        raise ValueError(
+            "Analyst name is required to assign a dataset."
+        )
+
+    if get_dataset(dataset_id) is None:
+        raise ValueError(
+            f"Dataset does not exist: {dataset_id}"
+        )
+
+    source_type = str(source_type).strip().upper()
+
+    if source_type not in SUPPORTED_SOURCE_TYPES:
+        raise ValueError(
+            f"Unsupported source type: {source_type}"
+        )
+
+    normalized_source = normalize_source_name(
+        source_type,
+        source_name
+    )
+
+    create_sources_table()
+
+    score = (
+        "NULL"
+        if similarity_score is None
+        else str(float(similarity_score))
+    )
+
+    execute_query(f"""
+        MERGE INTO {get_sources_table()} AS target
+        USING (
+            SELECT
+                '{escape_sql_string(dataset_id)}' AS dataset_id,
+                '{escape_sql_string(source_type)}' AS source_type,
+                '{escape_sql_string(normalized_source)}' AS source_name,
+                '{escape_sql_string(assigned_by)}' AS assigned_by,
+                CAST({score} AS DOUBLE) AS similarity_score,
+                '{datetime.now(timezone.utc).isoformat()}' AS assigned_at
+        ) AS source
+        ON target.source_type = source.source_type
+           AND target.source_name = source.source_name
+        WHEN MATCHED THEN UPDATE SET
+            target.dataset_id = source.dataset_id,
+            target.assigned_by = source.assigned_by,
+            target.similarity_score = source.similarity_score,
+            target.assigned_at = source.assigned_at
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
+    return {
+        "status": "SUCCESS",
+        "dataset_id": dataset_id,
+        "source_type": source_type,
+        "source_name": normalized_source
+    }
+
+
+def get_dataset_by_assigned_source(source_type, normalized_source):
+
+    create_sources_table()
+
+    rows = execute_query(f"""
+        SELECT dataset_id
+        FROM {get_sources_table()}
+        WHERE source_type = '{escape_sql_string(source_type)}'
+          AND source_name = '{escape_sql_string(normalized_source)}'
+        LIMIT 1
+    """)
+
+    if not rows:
+        return None
+
+    return get_dataset(rows[0][0])

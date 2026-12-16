@@ -5,8 +5,12 @@ from pipeline.dataset_registry import (
     register_dataset,
     get_dataset,
     get_dataset_by_source,
-    get_all_datasets
+    get_all_datasets,
+    assign_source_to_dataset
 )
+
+from pipeline.dataset_matcher import find_candidate_datasets
+from config.settings import SCHEMA_SIMILARITY_THRESHOLD
 
 from pipeline.data_standardizer import standardize_dataset
 from pipeline.data_profiler import profile_dataset
@@ -105,7 +109,6 @@ def prepare_databricks_dataset_information(state):
     }
 
     if not profile_result:
-
         profile_result = {
             "table_name": data_ref,
             "total_rows": total_rows,
@@ -125,7 +128,162 @@ def prepare_databricks_dataset_information(state):
 
 
 # ============================================================
-# 3. GET REGISTERED DATASET CANDIDATES
+# 3. ENRICH INCOMING SCHEMA WITH SAMPLE VALUES
+# ============================================================
+
+def enrich_schema_with_samples(schema, preview_records):
+    """
+    Attach sample values to incoming schema columns.
+
+    These sample values help the schema similarity engine
+    identify possible renamed columns.
+
+    Example:
+
+        Old column: stock
+        New column: inventory
+
+    If both columns contain similar sample values, the
+    similarity engine can use that evidence.
+
+    Supports:
+        - Schema as a dictionary
+        - Schema as a list of dictionaries
+        - Preview records as a list of dictionaries
+
+    This function does not modify the original schema.
+    """
+
+    if not schema:
+        return []
+
+    preview_records = preview_records or []
+
+    # --------------------------------------------------------
+    # Convert schema into a consistent list of dictionaries
+    # --------------------------------------------------------
+
+    if isinstance(schema, dict):
+
+        schema_columns = []
+
+        for column_name, column_info in schema.items():
+
+            if isinstance(column_info, dict):
+
+                column_metadata = dict(column_info)
+
+                column_metadata.setdefault(
+                    "column_name",
+                    column_name
+                )
+
+                schema_columns.append(column_metadata)
+
+            else:
+
+                schema_columns.append({
+                    "column_name": column_name,
+                    "data_type": column_info
+                })
+
+    elif isinstance(schema, list):
+
+        schema_columns = []
+
+        for column in schema:
+
+            if isinstance(column, dict):
+
+                schema_columns.append(dict(column))
+
+            elif isinstance(column, str):
+
+                schema_columns.append({
+                    "column_name": column,
+                    "data_type": "unknown"
+                })
+
+    else:
+
+        return schema
+
+    # --------------------------------------------------------
+    # Extract sample values from preview records
+    # --------------------------------------------------------
+
+    samples_by_column = {}
+
+    for record in preview_records:
+
+        if isinstance(record, dict):
+
+            record_data = record
+
+        elif hasattr(record, "asDict"):
+
+            record_data = record.asDict(recursive=True)
+
+        else:
+
+            continue
+
+        for column_name, value in record_data.items():
+
+            if value is None:
+                continue
+
+            samples = samples_by_column.setdefault(
+                column_name,
+                []
+            )
+
+            if len(samples) < 10:
+
+                samples.append(value)
+
+    # --------------------------------------------------------
+    # Attach sample values to schema columns
+    # --------------------------------------------------------
+
+    enriched_schema = []
+
+    for column in schema_columns:
+
+        column_name = (
+            column.get("column_name")
+            or column.get("original_name")
+            or column.get("name")
+        )
+
+        if not column_name:
+
+            enriched_schema.append(column)
+            continue
+
+        existing_samples = column.get(
+            "sample_values",
+            column.get("samples", [])
+        )
+
+        if not existing_samples:
+
+            existing_samples = samples_by_column.get(
+                column_name,
+                []
+            )
+
+        column["sample_values"] = list(
+            existing_samples
+        )[:10]
+
+        enriched_schema.append(column)
+
+    return enriched_schema
+
+
+# ============================================================
+# 4. GET REGISTERED DATASET CANDIDATES
 # ============================================================
 
 def get_dataset_candidates():
@@ -157,7 +315,101 @@ def get_dataset_candidates():
 
 
 # ============================================================
-# 4. IDENTIFY DATASET USING EXACT SOURCE
+# 5. GET SCORED DATASET CANDIDATES
+# ============================================================
+
+def get_scored_dataset_candidates(
+    incoming_schema,
+    preview_records=None
+):
+    """
+    Compare the incoming schema with registered datasets.
+
+    Incoming sample values are attached before matching.
+
+    The schema similarity engine can use:
+        1. Column-name similarity
+        2. Data-type similarity
+        3. Sample-value similarity
+
+    Candidates are suggestions only.
+    Analyst approval is still required.
+    """
+
+    enriched_schema = enrich_schema_with_samples(
+        schema=incoming_schema,
+        preview_records=preview_records
+    )
+
+    matches = find_candidate_datasets(
+        enriched_schema,
+        threshold=SCHEMA_SIMILARITY_THRESHOLD
+    )
+
+    candidates = []
+
+    for match in matches:
+
+        possible_renames = match.get(
+            "possible_renames",
+            []
+        )
+
+        if isinstance(possible_renames, list):
+
+            rename_count = len(possible_renames)
+
+        else:
+
+            rename_count = 0
+
+        # Fallback if the matcher returns rename details
+        # inside the matches list.
+        if rename_count == 0:
+
+            column_matches = match.get(
+                "matches",
+                []
+            )
+
+            rename_count = sum(
+                1
+                for item in column_matches
+                if isinstance(item, dict)
+                and item.get("match_type") == "POSSIBLE_RENAME"
+            )
+
+        reason = (
+            f"Schema similarity {match['score']:.0%}: "
+            f"{match['matched_columns']} matching column(s); "
+            f"{len(match['incoming_only_columns'])} new, "
+            f"{len(match['approved_only_columns'])} missing."
+        )
+
+        if rename_count > 0:
+
+            reason += (
+                f" {rename_count} possible renamed column(s) detected."
+            )
+
+        reason += " Analyst approval is required."
+
+        candidates.append(
+            DatasetCandidate(
+                dataset_id=match["dataset_id"],
+                dataset_name=match["dataset_name"],
+                source_type=match["source_type"],
+                source_name=match["source_name"],
+                confidence=match["score"],
+                reason=reason
+            )
+        )
+
+    return candidates, matches
+
+
+# ============================================================
+# 6. IDENTIFY DATASET USING EXACT SOURCE
 # ============================================================
 
 def identify_dataset_by_source(source_type, source_name):
@@ -189,7 +441,7 @@ def identify_dataset_by_source(source_type, source_name):
 
 
 # ============================================================
-# 5. IDENTIFY DATASET USING ANALYST SELECTION
+# 7. IDENTIFY DATASET USING ANALYST SELECTION
 # ============================================================
 
 def identify_dataset_by_selection(dataset_id):
@@ -212,7 +464,7 @@ def identify_dataset_by_selection(dataset_id):
 
 
 # ============================================================
-# 6. REGISTER NEW DATASET AFTER APPROVAL
+# 8. REGISTER NEW DATASET AFTER APPROVAL
 # ============================================================
 
 def register_new_dataset_after_approval(
@@ -266,7 +518,7 @@ def register_new_dataset_after_approval(
 
 
 # ============================================================
-# 7. REQUEST ANALYST CONFIRMATION
+# 9. REQUEST ANALYST CONFIRMATION
 # ============================================================
 
 def request_dataset_confirmation(
@@ -294,9 +546,17 @@ def request_dataset_confirmation(
         approval_type="DATASET_IDENTIFICATION",
         message=(
             f"The incoming source '{source_name}' "
-            "could not be matched to an existing dataset. "
-            "Please select an existing dataset or approve "
-            "registration as a new dataset."
+            "is not registered. "
+            + (
+                f"{len(candidates)} registered dataset(s) have a "
+                "similar approved schema. Choose one to assign this "
+                "source to it, or approve registration as a new "
+                "dataset."
+                if candidates
+                else
+                "No registered dataset has a similar approved schema. "
+                "Approve registration as a new dataset or reject."
+            )
         ),
         options=options,
         status="PENDING"
@@ -327,7 +587,7 @@ def request_dataset_confirmation(
 
 
 # ============================================================
-# 8. PREPARE INPUT BASED ON SOURCE TYPE
+# 10. PREPARE INPUT BASED ON SOURCE TYPE
 # ============================================================
 
 def prepare_incoming_dataset(state):
@@ -373,7 +633,7 @@ def prepare_incoming_dataset(state):
 
 
 # ============================================================
-# 9. BUILD SUCCESSFUL IDENTIFICATION RESPONSE
+# 11. BUILD SUCCESSFUL IDENTIFICATION RESPONSE
 # ============================================================
 
 def build_identification_response(
@@ -395,7 +655,6 @@ def build_identification_response(
 
     return {
 
-        # Always use the verified registry dataset ID.
         "dataset_id": dataset["dataset_id"],
 
         "dataset_name": dataset["dataset_name"],
@@ -443,7 +702,7 @@ def build_identification_response(
 
 
 # ============================================================
-# 10. MAIN DATASET IDENTIFICATION AGENT
+# 12. MAIN DATASET IDENTIFICATION AGENT
 # ============================================================
 
 def dataset_agent(state: WorkflowState) -> dict:
@@ -555,6 +814,56 @@ def dataset_agent(state: WorkflowState) -> dict:
         registered_dataset = identification.get("dataset")
 
         # ----------------------------------------------------
+        # D2. ANALYST APPROVED ASSIGNMENT TO EXISTING DATASET
+        # ----------------------------------------------------
+
+        if (
+            approval_type == "DATASET_IDENTIFICATION"
+            and approval_status == "APPROVED"
+            and selected_option == "ASSIGN_TO_EXISTING_DATASET"
+        ):
+
+            target_id = state.get("assigned_dataset_id")
+
+            if not target_id:
+                raise ValueError(
+                    "Assignment approved but no dataset was chosen."
+                )
+
+            target = identify_dataset_by_selection(target_id)
+
+            assigned_source_type = (
+                "DATABRICKS_TABLE"
+                if state.get("staged_table_name")
+                else source_type
+            )
+
+            assigned_source_name = (
+                state.get("staged_table_name")
+                or source_name
+            )
+
+            assign_source_to_dataset(
+                dataset_id=target_id,
+                source_type=assigned_source_type,
+                source_name=assigned_source_name,
+                assigned_by=state.get("approved_by"),
+                similarity_score=state.get("selected_similarity")
+            )
+
+            print(
+                "[DATASET] Source assigned to existing dataset "
+                "after analyst approval."
+            )
+
+            return build_identification_response(
+                dataset=target,
+                preparation=preparation,
+                state=state,
+                is_new_dataset=False
+            )
+
+        # ----------------------------------------------------
         # E. VALIDATE ID RECEIVED FROM INGESTION
         # ----------------------------------------------------
 
@@ -594,15 +903,12 @@ def dataset_agent(state: WorkflowState) -> dict:
                     is_new_dataset=False
                 )
 
-            # An ID supplied by ingestion should correspond
-            # to a registered source. Do not silently accept
-            # an ID that cannot be matched to this source.
             if source_type == "DATABRICKS_TABLE":
 
                 raise ValueError(
                     "The Ingestion Agent supplied dataset ID "
                     f"{incoming_dataset_id}, but no registered "
-                    "source was found for '{source_name}'. "
+                    f"source was found for '{source_name}'. "
                     "Please investigate the registry before "
                     "continuing."
                 )
@@ -625,7 +931,6 @@ def dataset_agent(state: WorkflowState) -> dict:
             )
         ):
 
-            # Recheck the source before registration.
             existing = identify_dataset_by_source(
                 source_type=source_type,
                 source_name=source_name
@@ -755,7 +1060,42 @@ def dataset_agent(state: WorkflowState) -> dict:
         # J. REQUEST ANALYST CONFIRMATION
         # ----------------------------------------------------
 
-        candidates = get_dataset_candidates()
+        search_error = None
+
+        try:
+
+            incoming_schema = (
+                state.get("incoming_schema")
+                or preparation["schema"]
+            )
+
+            preview_records = state.get(
+                "preview_records",
+                []
+            )
+
+            candidates, schema_matches = (
+                get_scored_dataset_candidates(
+                    incoming_schema=incoming_schema,
+                    preview_records=preview_records
+                )
+            )
+
+        except Exception as search_failure:
+
+            search_error = str(search_failure)
+
+            candidates, schema_matches = [], []
+
+            print(
+                "[DATASET] Schema candidate search unavailable: "
+                f"{search_error}"
+            )
+
+        print(
+            f"[DATASET] {len(candidates)} candidate dataset(s) "
+            f"at or above {SCHEMA_SIMILARITY_THRESHOLD:.0%} similarity."
+        )
 
         review_result = request_dataset_confirmation(
             source_type=source_type,
@@ -770,6 +1110,12 @@ def dataset_agent(state: WorkflowState) -> dict:
         return {
 
             **review_result,
+
+            "schema_candidates": schema_matches,
+
+            "candidate_search_error": search_error,
+
+            "similarity_threshold": SCHEMA_SIMILARITY_THRESHOLD,
 
             "standardized_data": standardized_data,
 

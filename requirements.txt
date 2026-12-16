@@ -1,0 +1,11 @@
+pandas
+numpy
+pydantic
+python-dotenv
+databricks-sql-connector
+langgraph
+langchain-core
+databricks-langchain
+pyarrow
+openpyxl
+lxml

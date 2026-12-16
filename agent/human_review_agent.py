@@ -136,6 +136,14 @@ def display_approval_request(state: dict[str, Any]) -> None:
             "an approved baseline."
         )
 
+    elif approval_type in (
+        "COLUMN_MAPPING",
+        "SCHEMA_MAPPING",
+        "INITIAL_SCHEMA_APPROVAL"
+    ):
+
+        pass
+
     else:
 
         print(
@@ -410,10 +418,87 @@ def handle_issue_insertion_approval(state: dict[str, Any]) -> dict:
 
 
 # ============================================================
+# 5B. INITIAL SCHEMA / BASELINE SNAPSHOT APPROVAL
+# ============================================================
+
+def handle_initial_schema_approval(state: dict[str, Any]) -> dict:
+    """
+    The analyst approves (or rejects) the first schema of a dataset.
+
+    Approval marks the current snapshot APPROVED in Databricks, which
+    makes it the baseline for future runs and for schema-based
+    dataset identification.
+    """
+
+    schema = state.get("standardized_schema") or []
+    snapshot_id = state.get("current_snapshot_id")
+
+    print("\nInitial schema proposed as the approved baseline:")
+
+    for column in schema:
+        print(
+            f"  - {column.get('column_name')} "
+            f"({column.get('data_type')})"
+        )
+
+    print("\nSnapshot to approve:", snapshot_id)
+
+    analyst_name = get_analyst_name()
+    approved = get_approval_decision()
+
+    from pipeline.snapshot_manager import update_snapshot_approval
+
+    if not approved:
+
+        if snapshot_id:
+            update_snapshot_approval(snapshot_id, "REJECTED")
+
+        return {
+            "approval_required": False,
+            "approval_type": "INITIAL_SCHEMA_APPROVAL",
+            "approval_status": "REJECTED",
+            "approved_by": analyst_name,
+            "approval_message": (
+                "Analyst rejected the initial schema and snapshot."
+            ),
+            "workflow_status": "FAILED",
+            "current_agent": "HUMAN_REVIEW_AGENT",
+            "next_agent": ""
+        }
+
+    if not snapshot_id:
+        raise ValueError(
+            "No current snapshot exists to approve as the baseline."
+        )
+
+    update_snapshot_approval(snapshot_id, "APPROVED")
+
+    return {
+        "approval_required": False,
+        "approval_type": "INITIAL_SCHEMA_APPROVAL",
+        "approval_status": "APPROVED",
+        "approved_by": analyst_name,
+        "approval_message": (
+            "Analyst approved the initial schema. "
+            "The snapshot is now the approved baseline."
+        ),
+        "workflow_status": "IN_PROGRESS",
+        "current_agent": "HUMAN_REVIEW_AGENT",
+        "next_agent": "QUALITY_AGENT"
+    }
+
+
+# ============================================================
 # 6. SCHEMA MAPPING APPROVAL
 # ============================================================
 
 def handle_schema_mapping_approval(state: dict[str, Any]) -> dict:
+    """
+    Review each ambiguous column mapping individually.
+
+    Produces decisions in the format expected by the Schema Mapping
+    Agent: incoming_column, previous_column, decision, analyst.
+    """
 
     review_items = state.get("mapping_review_items") or []
 
@@ -422,38 +507,35 @@ def handle_schema_mapping_approval(state: dict[str, Any]) -> dict:
             "No schema mapping review items are available."
         )
 
-    print("\nSchema mapping review:")
-
-    for index, item in enumerate(review_items, start=1):
-        print(f"{index}. {item}")
-
     analyst_name = get_analyst_name()
-    approved = get_approval_decision()
-
-    if not approved:
-
-        return {
-            "mapping_approval_required": False,
-            "mapping_approval_status": "REJECTED",
-            "mapping_approval_decisions": [],
-
-            "approval_required": False,
-            "approval_status": "REJECTED",
-            "approved_by": analyst_name,
-
-            "workflow_status": "FAILED",
-            "current_agent": "HUMAN_REVIEW_AGENT",
-            "next_agent": ""
-        }
 
     decisions = []
 
-    for item in review_items:
+    print("\nSchema mapping review (one decision per column):")
+
+    for index, item in enumerate(review_items, start=1):
+
+        incoming = item.get("incoming_column")
+        previous = item.get("suggested_previous_column")
+
+        print(f"\n{index}. incoming column : {incoming}")
+        print(f"   suggested match : {previous}")
+        print(f"   confidence      : {item.get('confidence')}")
+        print(f"   name similarity : {item.get('name_similarity')}")
+        print(f"   type compatible : {item.get('type_compatibility')}")
+
+        approved = get_approval_decision()
 
         decisions.append({
-            "item": item,
-            "approved": True,
-            "approved_by": analyst_name
+            "incoming_column": incoming,
+            "previous_column": previous,
+            "decision": "APPROVED" if approved else "REJECTED",
+            "analyst": analyst_name,
+            "confidence": item.get("confidence"),
+            "reason": (
+                None if approved
+                else "Rejected by analyst during mapping review"
+            )
         })
 
     return {
@@ -462,6 +544,7 @@ def handle_schema_mapping_approval(state: dict[str, Any]) -> dict:
         "mapping_approval_decisions": decisions,
 
         "approval_required": False,
+        "approval_type": "COLUMN_MAPPING",
         "approval_status": "APPROVED",
         "approved_by": analyst_name,
 
@@ -498,8 +581,11 @@ def human_review_agent(state: dict[str, Any]) -> dict:
         if approval_type == "ISSUE_INSERTION":
             return handle_issue_insertion_approval(state)
 
-        if approval_type == "SCHEMA_MAPPING":
+        if approval_type in ("SCHEMA_MAPPING", "COLUMN_MAPPING"):
             return handle_schema_mapping_approval(state)
+
+        if approval_type == "INITIAL_SCHEMA_APPROVAL":
+            return handle_initial_schema_approval(state)
 
         raise ValueError(
             f"Unsupported approval type: {approval_type}"
