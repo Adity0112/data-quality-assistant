@@ -19,8 +19,8 @@ def is_databricks_source(state):
     """
     Identify whether the incoming dataset is a Databricks table.
 
-    A Databricks dataset is represented by data_ref.
-    Its full records are never downloaded into Pandas here.
+    Databricks datasets use data_ref.
+    Full records are never downloaded into Pandas here.
     """
 
     source_type = str(
@@ -37,12 +37,64 @@ def is_databricks_source(state):
 
 
 # ============================================================
-# 2. PREPARE INCOMING COLUMN METADATA
+# 2. GET APPROVED BASELINE
+# ============================================================
+
+def get_approved_baseline(state):
+    """
+    Get the latest approved snapshot and its schema.
+
+    New fields:
+        baseline_snapshot
+        baseline_schema
+        has_approved_baseline
+
+    Backward compatibility:
+        previous_approved_schema
+        previous_approved_snapshot_id
+    """
+
+    baseline_snapshot = (
+        state.get("baseline_snapshot") or {}
+    )
+
+    baseline_schema = (
+        state.get("baseline_schema")
+        or state.get("previous_approved_schema")
+        or []
+    )
+
+    baseline_snapshot_id = (
+        baseline_snapshot.get("snapshot_id")
+        or state.get("previous_approved_snapshot_id")
+        or state.get("previous_snapshot_id")
+    )
+
+    has_approved_baseline = (
+        state.get("has_approved_baseline") is True
+        or bool(baseline_schema)
+    )
+
+    # An approved baseline must have an ID and a schema.
+    if not baseline_snapshot_id or not baseline_schema:
+        has_approved_baseline = False
+
+    return {
+        "has_approved_baseline": has_approved_baseline,
+        "baseline_snapshot_id": baseline_snapshot_id,
+        "baseline_snapshot": baseline_snapshot,
+        "baseline_schema": baseline_schema
+    }
+
+
+# ============================================================
+# 3. PREPARE INCOMING COLUMN METADATA
 # ============================================================
 
 def prepare_incoming_metadata(state):
 
     incoming_schema = state.get("incoming_schema") or []
+
     incoming_data = state.get("incoming_data")
 
     if incoming_data is None:
@@ -52,7 +104,6 @@ def prepare_incoming_metadata(state):
 
     # --------------------------------------------------------
     # CASE 1: SCHEMA METADATA EXISTS
-    # Works for Databricks and file uploads.
     # --------------------------------------------------------
 
     if incoming_schema:
@@ -88,17 +139,18 @@ def prepare_incoming_metadata(state):
                 ) or []
 
             else:
+
                 raise TypeError(
-                    "Incoming schema must contain strings or dictionaries"
+                    "Incoming schema must contain strings or dictionaries."
                 )
 
             if column_name is None:
+
                 raise ValueError(
-                    "Incoming schema contains a column without a name"
+                    "Incoming schema contains a column without a name."
                 )
 
-            # Enrich missing samples using the small preview.
-            # This does not fetch additional Databricks records.
+            # Use the small preview to enrich missing samples.
             if not sample_values and preview_records:
 
                 sample_values = [
@@ -110,8 +162,7 @@ def prepare_incoming_metadata(state):
                     )
                 ][:5]
 
-            # For file uploads, use a small DataFrame sample
-            # only when schema samples are unavailable.
+            # For file uploads, use a small DataFrame sample.
             if (
                 not sample_values
                 and incoming_data is not None
@@ -169,12 +220,12 @@ def prepare_incoming_metadata(state):
         }
 
     raise ValueError(
-        "Incoming schema or file DataFrame is required"
+        "Incoming schema or file DataFrame is required."
     )
 
 
 # ============================================================
-# 3. APPLY ANALYST MAPPING DECISIONS
+# 4. APPLY ANALYST MAPPING DECISIONS
 # ============================================================
 
 def apply_mapping_decisions(dataset_id, decisions):
@@ -198,8 +249,9 @@ def apply_mapping_decisions(dataset_id, decisions):
         analyst = decision.get("analyst")
 
         if not analyst:
+
             raise ValueError(
-                "Analyst name is required for mapping decisions"
+                "Analyst name is required for mapping decisions."
             )
 
         if action == "APPROVED":
@@ -226,6 +278,7 @@ def apply_mapping_decisions(dataset_id, decisions):
             )
 
         else:
+
             raise ValueError(
                 f"Unsupported mapping decision: {action}"
             )
@@ -241,7 +294,7 @@ def apply_mapping_decisions(dataset_id, decisions):
 
 
 # ============================================================
-# 4. BUILD MAPPING REVIEW REQUEST
+# 5. BUILD MAPPING REVIEW REQUEST
 # ============================================================
 
 def build_mapping_review_request(mapping_result):
@@ -256,21 +309,27 @@ def build_mapping_review_request(mapping_result):
                 "incoming_column": mapping.get(
                     "incoming_column"
                 ),
+
                 "suggested_previous_column": mapping.get(
                     "previous_column"
                 ),
+
                 "confidence": mapping.get(
                     "confidence"
                 ),
+
                 "name_similarity": mapping.get(
                     "name_similarity"
                 ),
+
                 "type_compatibility": mapping.get(
                     "type_compatibility"
                 ),
+
                 "sample_similarity": mapping.get(
                     "sample_similarity"
                 ),
+
                 "decision_required": True
             })
 
@@ -278,7 +337,7 @@ def build_mapping_review_request(mapping_result):
 
 
 # ============================================================
-# 5. PREPARE SCHEMA FOR STORAGE
+# 6. PREPARE SCHEMA FOR STORAGE
 # ============================================================
 
 def prepare_standardized_schema(incoming_metadata):
@@ -300,7 +359,38 @@ def prepare_standardized_schema(incoming_metadata):
 
 
 # ============================================================
-# 6. PREPARE SCHEMA CHANGE SUMMARY
+# 7. PREPARE DATA REFERENCES
+# ============================================================
+
+def prepare_data_outputs(state):
+
+    """
+    Keep Databricks data as a table reference.
+    Never load the full Databricks table into Pandas.
+    """
+
+    if is_databricks_source(state):
+
+        return {
+            "standardized_data": None,
+            "data_ref": state.get("data_ref"),
+            "standardized_schema": None
+        }
+
+    incoming_data = state.get("incoming_data")
+
+    if incoming_data is None:
+        incoming_data = state.get("standardized_data")
+
+    return {
+        "standardized_data": incoming_data,
+        "data_ref": state.get("data_ref"),
+        "standardized_schema": None
+    }
+
+
+# ============================================================
+# 8. PREPARE SCHEMA CHANGE SUMMARY
 # ============================================================
 
 def prepare_schema_change_summary(
@@ -345,40 +435,7 @@ def prepare_schema_change_summary(
 
 
 # ============================================================
-# 7. PREPARE DATA REFERENCES
-# ============================================================
-
-def prepare_data_outputs(state):
-
-    """
-    Keep file uploads as DataFrames.
-
-    Keep Databricks datasets as table references.
-    Never put a full Databricks DataFrame into state.
-    """
-
-    if is_databricks_source(state):
-
-        return {
-            "standardized_data": None,
-            "data_ref": state.get("data_ref"),
-            "standardized_schema": None
-        }
-
-    incoming_data = state.get("incoming_data")
-
-    if incoming_data is None:
-        incoming_data = state.get("standardized_data")
-
-    return {
-        "standardized_data": incoming_data,
-        "data_ref": state.get("data_ref"),
-        "standardized_schema": None
-    }
-
-
-# ============================================================
-# 8. MAIN SCHEMA MAPPING AGENT
+# 9. MAIN SCHEMA MAPPING AGENT
 # ============================================================
 
 def schema_mapping_agent(state):
@@ -388,15 +445,19 @@ def schema_mapping_agent(state):
         dataset_id = state.get("dataset_id")
 
         if not dataset_id:
+
             raise ValueError(
-                "Dataset ID is required before schema mapping"
+                "Dataset ID is required before schema mapping."
             )
 
         databricks_source = is_databricks_source(state)
 
+        print("\n" + "=" * 65)
+        print("             NEXUS AI - SCHEMA MAPPING")
+        print("=" * 65)
+
         # ----------------------------------------------------
-        # Prepare incoming metadata.
-        # No full Databricks table download occurs here.
+        # STEP 1: PREPARE INCOMING METADATA
         # ----------------------------------------------------
 
         incoming_metadata = prepare_incoming_metadata(state)
@@ -407,15 +468,64 @@ def schema_mapping_agent(state):
 
         data_outputs = prepare_data_outputs(state)
 
-        approved_schema = state.get(
-            "previous_approved_schema"
-        ) or []
+        # ----------------------------------------------------
+        # STEP 2: GET APPROVED BASELINE
+        # ----------------------------------------------------
+
+        baseline = get_approved_baseline(state)
+
+        approved_schema = baseline["baseline_schema"]
+
+        baseline_snapshot_id = baseline[
+            "baseline_snapshot_id"
+        ]
+
+        has_approved_baseline = baseline[
+            "has_approved_baseline"
+        ]
+
+        print("\nDataset ID:", dataset_id)
+
+        print(
+            "Incoming columns:",
+            len(incoming_schema)
+        )
+
+        if has_approved_baseline:
+
+            print("\n[BASELINE] Approved baseline found.")
+
+            print(
+                "Baseline snapshot ID:",
+                baseline_snapshot_id
+            )
+
+            print(
+                "Approved schema columns:",
+                len(approved_schema)
+            )
+
+        else:
+
+            print("\n[BASELINE] No approved baseline available.")
+
+        # ----------------------------------------------------
+        # STEP 3: KEEP BASELINE FIELDS IN STATE
+        # ----------------------------------------------------
+
+        baseline_state = {
+            "has_approved_baseline": has_approved_baseline,
+            "baseline_snapshot": baseline["baseline_snapshot"],
+            "baseline_schema": approved_schema,
+            "previous_approved_schema": approved_schema,
+            "previous_approved_snapshot_id": baseline_snapshot_id
+        }
 
         # ====================================================
-        # CASE 1: FIRST SNAPSHOT
+        # CASE 1: NO APPROVED BASELINE
         # ====================================================
 
-        if not approved_schema:
+        if not has_approved_baseline:
 
             initial_columns = [
                 item["column_name"]
@@ -429,9 +539,11 @@ def schema_mapping_agent(state):
                 "new_columns": initial_columns,
                 "missing_previous_columns": [],
                 "type_changes": [],
+
                 "total_incoming_columns": len(
                     incoming_schema
                 ),
+
                 "total_previous_columns": 0
             }
 
@@ -442,12 +554,12 @@ def schema_mapping_agent(state):
                     "status": "FIRST_SNAPSHOT",
                     "message": (
                         "No previous approved schema exists. "
-                        "Incoming schema is prepared as the initial baseline. "
-                        "Original data types and values are preserved."
+                        "Incoming schema is prepared as the initial baseline."
                     )
                 },
 
                 **data_outputs,
+                **baseline_state,
 
                 "standardized_schema": incoming_schema,
 
@@ -458,6 +570,7 @@ def schema_mapping_agent(state):
                     "removed_columns": [],
                     "renamed_columns": [],
                     "type_changes": [],
+
                     "total_new_columns": len(initial_columns),
                     "total_removed_columns": 0,
                     "total_renamed_columns": 0,
@@ -474,9 +587,8 @@ def schema_mapping_agent(state):
                 "approval_status": "PENDING",
 
                 "approval_message": (
-                    "Initial schema is prepared. "
-                    "Analyst approval is required before "
-                    "it becomes the approved baseline."
+                    "No approved baseline exists. "
+                    "Analyst approval is required for the initial schema."
                 ),
 
                 "workflow_status": "WAITING_FOR_APPROVAL",
@@ -485,8 +597,10 @@ def schema_mapping_agent(state):
             }
 
         # ====================================================
-        # CASE 2: MAP EXISTING DATASET
+        # CASE 2: EXISTING APPROVED DATASET
         # ====================================================
+
+        print("\n[SCHEMA MAPPING] Comparing incoming schema with approved schema.")
 
         mapping_result = map_columns(
             incoming_metadata=incoming_metadata,
@@ -495,9 +609,9 @@ def schema_mapping_agent(state):
             use_saved_mappings=True
         )
 
-        # ====================================================
-        # CASE 3: APPLY ANALYST DECISIONS
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 4: APPLY ANALYST DECISIONS
+        # ----------------------------------------------------
 
         decisions = state.get(
             "mapping_approval_decisions",
@@ -513,7 +627,6 @@ def schema_mapping_agent(state):
                 decisions
             )
 
-            # Re-run mapping after saving analyst decisions.
             mapping_result = map_columns(
                 incoming_metadata=incoming_metadata,
                 approved_schema=approved_schema,
@@ -521,9 +634,9 @@ def schema_mapping_agent(state):
                 use_saved_mappings=True
             )
 
-        # ====================================================
-        # CASE 4: VALIDATE SCHEMA
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 5: VALIDATE SCHEMA
+        # ----------------------------------------------------
 
         schema_result = validate_mapped_schema(
             incoming_metadata=incoming_metadata,
@@ -538,6 +651,7 @@ def schema_mapping_agent(state):
                 "normalization_result": schema_result,
 
                 **data_outputs,
+                **baseline_state,
 
                 "standardized_schema": incoming_schema,
 
@@ -562,17 +676,17 @@ def schema_mapping_agent(state):
                 ]
             }
 
-        # ====================================================
-        # CASE 5: CHECK AMBIGUOUS MAPPINGS
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 6: CHECK AMBIGUOUS MAPPINGS
+        # ----------------------------------------------------
 
         review_items = build_mapping_review_request(
             mapping_result
         )
 
-        # ====================================================
-        # CASE 6: PREPARE CHANGE SUMMARY
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 7: PREPARE CHANGE SUMMARY
+        # ----------------------------------------------------
 
         change_summary = prepare_schema_change_summary(
             mapping_result,
@@ -586,9 +700,9 @@ def schema_mapping_agent(state):
             or change_summary["type_changes"]
         )
 
-        # ====================================================
-        # CASE 7: REQUEST ANALYST REVIEW
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 8: REQUEST ANALYST REVIEW
+        # ----------------------------------------------------
 
         if review_items:
 
@@ -597,6 +711,7 @@ def schema_mapping_agent(state):
                 "normalization_result": schema_result,
 
                 **data_outputs,
+                **baseline_state,
 
                 "standardized_schema": incoming_schema,
 
@@ -627,15 +742,28 @@ def schema_mapping_agent(state):
                 "next_agent": "HUMAN_REVIEW"
             }
 
-        # ====================================================
-        # CASE 8: SCHEMA ACCEPTED
-        # ====================================================
+        # ----------------------------------------------------
+        # STEP 9: SCHEMA ACCEPTED
+        # ----------------------------------------------------
+
+        print("\n[SCHEMA MAPPING] Mapping completed successfully.")
+
+        print(
+            "Baseline snapshot:",
+            baseline_snapshot_id
+        )
+
+        print(
+            "Schema changes detected:",
+            schema_changed
+        )
 
         return {
             "mapping_result": mapping_result,
             "normalization_result": schema_result,
 
             **data_outputs,
+            **baseline_state,
 
             "standardized_schema": incoming_schema,
 
@@ -668,6 +796,8 @@ def schema_mapping_agent(state):
         }
 
     except Exception as error:
+
+        print("\n[SCHEMA MAPPING ERROR]", str(error))
 
         return {
             "mapping_approval_status": "FAILED",

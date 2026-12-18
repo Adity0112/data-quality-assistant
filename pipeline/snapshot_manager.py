@@ -735,6 +735,7 @@ def save_bronze_snapshot(source_table, dataset_id=None):
 
 
 
+
 # ============================================================
 # 10. GET SNAPSHOT HISTORY
 # ============================================================
@@ -743,16 +744,16 @@ def get_bronze_history(source_table=None, dataset_id=None):
     """
     Retrieve snapshot history.
 
-    Preferred usage:
+    Supports:
+        get_bronze_history(dataset_id="...")
+        get_bronze_history(source_table="tyre_dataset_v2")
         get_bronze_history(
-            source_table="my_table",
-            dataset_id="registered-dataset-uuid"
+            source_table="tyre_dataset_v2",
+            dataset_id="..."
         )
 
-    When dataset_id is supplied, history is filtered by BOTH
-    source_table and dataset_id.
-
-    The source-only option is retained for backward compatibility.
+    When dataset_id is supplied, it identifies the logical dataset.
+    source_table is an optional additional filter.
     """
 
     create_history_table()
@@ -769,39 +770,44 @@ def get_bronze_history(source_table=None, dataset_id=None):
             total_records,
             total_columns,
             approval_status
-
         FROM {history}
-
         WHERE snapshot_id IS NOT NULL
           AND snapshot_table IS NOT NULL
     """
 
+    # --------------------------------------------------------
+    # FILTER BY DATASET ID
+    # --------------------------------------------------------
+
     if dataset_id:
 
-        if not source_table:
+        from pipeline.dataset_registry import get_dataset
+
+        dataset = get_dataset(dataset_id)
+
+        if not dataset:
             raise ValueError(
-                "source_table is required when dataset_id is supplied."
+                f"Dataset ID does not exist: {dataset_id}"
             )
 
-        source_table = validate_source_table(source_table)
-
-        # Verify that this ID belongs to the requested source.
-        validate_dataset_identity(
-            source_table=source_table,
-            dataset_id=dataset_id
-        )
+        if dataset.get("source_type") != "DATABRICKS_TABLE":
+            raise ValueError(
+                f"Dataset {dataset_id} is not registered "
+                "as a DATABRICKS_TABLE."
+            )
 
         safe_dataset_id = escape_sql_string(dataset_id)
-        safe_source_table = escape_sql_string(source_table)
 
         query += f"""
             AND dataset_id = '{safe_dataset_id}'
-            AND source_table = '{safe_source_table}'
         """
 
-    elif source_table:
+    # --------------------------------------------------------
+    # OPTIONAL SOURCE TABLE FILTER
+    # --------------------------------------------------------
 
-        # Backward-compatible source-only lookup.
+    if source_table:
+
         source_table = validate_source_table(source_table)
 
         safe_source_table = escape_sql_string(source_table)
@@ -809,6 +815,10 @@ def get_bronze_history(source_table=None, dataset_id=None):
         query += f"""
             AND source_table = '{safe_source_table}'
         """
+
+    # --------------------------------------------------------
+    # NEWEST SNAPSHOTS FIRST
+    # --------------------------------------------------------
 
     query += """
         ORDER BY snapshot_timestamp DESC
@@ -832,6 +842,7 @@ def get_bronze_history(source_table=None, dataset_id=None):
         })
 
     return history_records
+
 
 
 # ============================================================
@@ -1037,33 +1048,45 @@ def approve_snapshot(snapshot_id):
 
 
 
+
 # ============================================================
-# 16. GET LATEST TWO SNAPSHOTS
+# 16. GET LATEST SNAPSHOT AND APPROVED BASELINE
 # ============================================================
 
 def get_latest_snapshots(source_table=None, dataset_id=None):
     """
-    Get the latest two snapshots for one registered dataset.
+    Retrieve snapshots for one logical dataset.
 
-    The previous snapshot must be APPROVED.
+    Dataset ID alone is sufficient.
 
-    Dataset ID is recommended and ensures that snapshots
-    from another dataset cannot be selected.
+    Rules:
+        1. Retrieve history by dataset ID.
+        2. Latest snapshot = newest snapshot of any status.
+        3. Baseline = newest APPROVED snapshot.
+        4. Never use PENDING_APPROVAL or REJECTED as baseline.
+        5. The newest approved snapshot may also be the latest.
     """
 
-    if not source_table or not dataset_id:
+    if not dataset_id and not source_table:
+        raise ValueError(
+            "Either dataset_id or source_table is required."
+        )
 
-        return {
-            "message": (
-                "Both source_table and dataset_id are required "
-                "for dataset-specific snapshot retrieval."
-            ),
-            "snapshots": []
-        }
+    if source_table:
+        source_table = validate_source_table(source_table)
 
-    source_table = validate_source_table(source_table)
+    print("[SNAPSHOT] Searching snapshot history...")
 
-    # Retrieve only this dataset's snapshots.
+    if dataset_id:
+        print(f"[SNAPSHOT] Dataset ID: {dataset_id}")
+
+    if source_table:
+        print(f"[SNAPSHOT] Source table: {source_table}")
+
+    # --------------------------------------------------------
+    # GET HISTORY
+    # --------------------------------------------------------
+
     history = get_bronze_history(
         source_table=source_table,
         dataset_id=dataset_id
@@ -1072,55 +1095,109 @@ def get_latest_snapshots(source_table=None, dataset_id=None):
     if not history:
 
         return {
-            "message": "No snapshots found for this dataset.",
             "dataset_id": dataset_id,
-            "snapshots": []
+            "source_table": source_table,
+            "latest_snapshot": None,
+            "previous_snapshot": None,
+            "baseline_snapshot": None,
+            "has_approved_baseline": False,
+            "snapshots": [],
+            "message": "No snapshots found for this dataset."
         }
 
+    # History is already sorted newest first.
     latest_snapshot = history[0]
+
+    # --------------------------------------------------------
+    # FIND NEWEST APPROVED SNAPSHOT
+    # --------------------------------------------------------
 
     approved_snapshots = [
         item
         for item in history
-        if item["approval_status"] == "APPROVED"
+        if str(item.get("approval_status", "")).strip().upper()
+        == "APPROVED"
     ]
 
-    if not approved_snapshots:
-
-        return {
-            "message": (
-                "No approved previous snapshot found. "
-                "Approve a snapshot before comparison."
-            ),
-            "dataset_id": dataset_id,
-            "latest_snapshot": latest_snapshot,
-            "snapshots": history
-        }
-
-    previous_snapshot = next(
-        (
-            item
-            for item in approved_snapshots
-            if item["snapshot_id"] != latest_snapshot["snapshot_id"]
-        ),
-        None
+    baseline_snapshot = (
+        approved_snapshots[0]
+        if approved_snapshots
+        else None
     )
 
-    if previous_snapshot is None:
+    # --------------------------------------------------------
+    # DISPLAY RESULT
+    # --------------------------------------------------------
 
-        return {
-            "message": (
-                "At least two snapshots are required, "
-                "including one approved previous snapshot."
-            ),
-            "dataset_id": dataset_id,
-            "latest_snapshot": latest_snapshot,
-            "snapshots": history
-        }
+    if baseline_snapshot:
+
+        print(
+            "[SNAPSHOT] Approved baseline found: "
+            f"{baseline_snapshot['snapshot_id']}"
+        )
+
+    else:
+
+        print(
+            "[SNAPSHOT] No approved baseline exists."
+        )
 
     return {
-        "dataset_id": dataset_id,
-        "source_table": source_table,
-        "previous_snapshot": previous_snapshot,
-        "latest_snapshot": latest_snapshot
+        "dataset_id": dataset_id or history[0]["dataset_id"],
+        "source_table": source_table or history[0]["source_table"],
+        "latest_snapshot": latest_snapshot,
+        "previous_snapshot": baseline_snapshot,
+        "baseline_snapshot": baseline_snapshot,
+        "has_approved_baseline": baseline_snapshot is not None,
+        "snapshots": history,
+        "message": (
+            "Latest approved baseline found."
+            if baseline_snapshot
+            else "No approved baseline exists for this dataset."
+        )
     }
+
+# ============================================================
+# 17. GET SCHEMA OF A PARTICULAR SNAPSHOT
+# ============================================================
+
+def get_snapshot_schema(snapshot_id, dataset_id):
+    """
+    Retrieve schema belonging to one specific snapshot.
+    """
+
+    snapshot_id = validate_snapshot_id(snapshot_id)
+
+    if not dataset_id:
+        raise ValueError("Dataset ID is required.")
+
+    schema_table = get_schema_history_table()
+
+    safe_snapshot_id = escape_sql_string(snapshot_id)
+    safe_dataset_id = escape_sql_string(dataset_id)
+
+    query = f"""
+        SELECT
+            column_name,
+            data_type
+        FROM {schema_table}
+        WHERE snapshot_id = '{safe_snapshot_id}'
+          AND dataset_id = '{safe_dataset_id}'
+        ORDER BY column_name
+    """
+
+    rows = execute_query(query)
+
+    if not rows:
+        raise ValueError(
+            f"No schema found for snapshot {snapshot_id} "
+            f"and dataset {dataset_id}."
+        )
+
+    return [
+        {
+            "column_name": row[0],
+            "data_type": row[1]
+        }
+        for row in rows
+    ]

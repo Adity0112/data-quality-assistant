@@ -13,10 +13,13 @@ Workflow:
     -> ANALYST APPROVAL
     -> LOCAL FILE STAGING (if applicable)
     -> PREVIOUS APPROVED BASELINE SELECTION
-    -> FIRST BASELINE APPROVAL (if no previous baseline)
+    -> FIRST BASELINE APPROVAL (only if no baseline exists)
     -> SNAPSHOT CREATION
     -> SCHEMA MAPPING
     -> QUALITY
+    -> BUSINESS KEY DISCOVERY AND VALIDATION
+    -> HUMAN BUSINESS KEY APPROVAL (if required)
+    -> BUSINESS KEY REVALIDATION
     -> COMPARISON
     -> IMPACT
     -> REPORT
@@ -40,6 +43,7 @@ from agent.ingestion_agent import ingestion_agent
 from agent.dataset_agent import dataset_agent
 from agent.schema_mapping_agent import schema_mapping_agent
 from agent.quality_agent import quality_agent
+from agent.business_key_agent import business_key_agent
 from agent.comparison_agent import comparison_agent
 from agent.impact_agent import impact_agent
 from agent.report_agent import report_agent
@@ -57,7 +61,11 @@ from agent.human_review_agent import (
 # ============================================================
 
 from pipeline.ingestion import get_available_tables
-from pipeline.file_loader import stage_file_to_databricks
+
+from pipeline.file_loader import (
+    stage_file_to_databricks
+)
+
 from pipeline.format_detector import (
     detect_format,
     get_supported_formats,
@@ -292,6 +300,7 @@ def create_initial_state(
         "incoming_data": None,
         "standardized_data": None,
         "incoming_schema": [],
+        "preview_records": [],
 
         # Dataset identification
         "dataset_id": None,
@@ -312,15 +321,30 @@ def create_initial_state(
         "mapping_approval_required": False,
         "normalization_result": {},
 
-        # Snapshots
+        # Snapshots and approved baseline
         "current_snapshot_id": None,
         "previous_snapshot_id": None,
         "previous_approved_snapshot_id": None,
 
-        # Quality and comparison
+        "has_approved_baseline": False,
+        "baseline_snapshot": None,
+        "baseline_schema": [],
+
+        # Quality
         "quality_results": {},
-        "comparison_result": {},
+
+        # Business key
         "approved_business_key": None,
+        "business_key_columns": [],
+        "business_key_candidates": [],
+        "business_key_candidate_combinations": [],
+        "business_key_candidate_validation_results": [],
+        "valid_business_key_candidates": [],
+        "business_key_status": None,
+        "business_key_validation_results": {},
+
+        # Comparison
+        "comparison_result": {},
 
         # Impact and reporting
         "impact_result": {},
@@ -401,8 +425,8 @@ def run_with_approvals(
     """
     Run an agent and handle its supported approval requests.
 
-    After approval, rerun the agent only when its approval type
-    requires the agent to continue processing.
+    After approval, rerun the same agent only when its approval
+    type requires additional processing.
     """
 
     state = run_agent(
@@ -449,7 +473,6 @@ def run_with_approvals(
         if not RERUN_AFTER_APPROVAL[approval_type]:
             return state
 
-        # Approval is available. Run the agent again.
         state = run_agent(
             agent_function,
             agent_name,
@@ -730,7 +753,7 @@ def stage_local_file(state):
         "source_name": table_name,
         "source_table": table_name,
         "table_name": table_name,
-        "full_table_name": f"{CATALOG}.{SCHEMA}.{table_name}",
+        "full_table_name": f"{CATAL}.{SCHEMA}.{table_name}",
         "file_path": None,
         "incoming_data": None,
         "standardized_data": None
@@ -740,18 +763,63 @@ def stage_local_file(state):
 
 
 # ============================================================
-# 10. SNAPSHOT HISTORY
+# 10. SNAPSHOT HISTORY AND APPROVED BASELINE
 # ============================================================
 
-def get_previous_snapshot(source_table, dataset_id):
+def extract_baseline_from_state(state):
+    """
+    Read the approved baseline already identified by Dataset Agent.
+    """
 
-    if not source_table or not dataset_id:
-        raise ValueError(
-            "source_table and dataset_id are required."
-        )
+    baseline_snapshot = state.get("baseline_snapshot") or {}
+
+    baseline_schema = (
+        state.get("baseline_schema")
+        or state.get("previous_approved_schema")
+        or []
+    )
+
+    baseline_id = (
+        baseline_snapshot.get("snapshot_id")
+        or baseline_snapshot.get("SNAPSHOT_ID")
+        or state.get("previous_approved_snapshot_id")
+        or state.get("previous_snapshot_id")
+    )
+
+    baseline_status = str(
+        baseline_snapshot.get("approval_status")
+        or baseline_snapshot.get("APPROVAL_STATUS")
+        or "APPROVED"
+    ).upper()
+
+    has_baseline = (
+        state.get("has_approved_baseline") is True
+        or bool(baseline_id and baseline_schema)
+    )
+
+    if (
+        has_baseline
+        and baseline_id
+        and baseline_status == "APPROVED"
+    ):
+        return {
+            "snapshot_id": baseline_id,
+            "snapshot": baseline_snapshot,
+            "schema": baseline_schema
+        }
+
+    return None
+
+
+def get_previous_snapshot(source_table, dataset_id):
+    """
+    Fallback baseline lookup by dataset ID.
+    """
+
+    if not dataset_id:
+        raise ValueError("dataset_id is required.")
 
     history = get_bronze_history(
-        source_table=source_table,
         dataset_id=dataset_id
     )
 
@@ -768,56 +836,114 @@ def get_previous_snapshot(source_table, dataset_id):
     if not approved_snapshots:
         return None
 
-    # The history function is expected to return newest first.
     return approved_snapshots[0].get("snapshot_id")
 
 
 def handle_previous_snapshot_approval(state):
 
-    source_table = state.get("table_name")
     dataset_id = state.get("dataset_id")
+    source_table = state.get("table_name")
+
+    if not dataset_id:
+        raise ValueError(
+            "Cannot select baseline without dataset_id."
+        )
+
+    # PRIORITY 1: Dataset Agent baseline
+
+    baseline = extract_baseline_from_state(state)
+
+    if baseline:
+
+        previous_snapshot_id = baseline["snapshot_id"]
+
+        state.update({
+            "has_approved_baseline": True,
+            "baseline_snapshot": baseline["snapshot"],
+            "baseline_schema": baseline["schema"],
+            "previous_snapshot_id": previous_snapshot_id,
+            "previous_approved_snapshot_id": previous_snapshot_id,
+            "previous_approved_schema": baseline["schema"],
+            "approval_required": False,
+            "approval_status": "APPROVED",
+            "approval_type": None,
+            "approval_decision": "APPROVED",
+            "workflow_status": "IN_PROGRESS"
+        })
+
+        print_section("PREVIOUS APPROVED BASELINE")
+
+        print("Baseline source: Dataset Agent")
+        print("Dataset ID:", dataset_id)
+        print("Latest approved snapshot:", previous_snapshot_id)
+        print("Baseline schema columns:", len(baseline["schema"]))
+
+        print("\nApproved baseline selected successfully.")
+
+        return state
+
+    # PRIORITY 2: Snapshot history fallback
+
+    print(
+        "\nDataset Agent baseline was not available "
+        "in the workflow state."
+    )
+
+    print("Checking snapshot history by dataset ID...")
 
     previous_snapshot_id = get_previous_snapshot(
         source_table=source_table,
         dataset_id=dataset_id
     )
 
-    state["previous_snapshot_id"] = previous_snapshot_id
-
-    print_section("PREVIOUS APPROVED BASELINE")
-
-    print("Latest approved snapshot:", previous_snapshot_id)
-
-    if not previous_snapshot_id:
-
-        print("\nNo approved baseline snapshot found.")
+    if previous_snapshot_id:
 
         state.update({
-            "previous_approved_snapshot_id": None,
-            "approval_required": True,
-            "approval_status": "PENDING",
-            "approval_type": "FIRST_SNAPSHOT_BASELINE",
-            "workflow_status": "WAITING_FOR_APPROVAL",
-            "current_agent": "HUMAN_REVIEW",
-            "next_agent": ""
+            "has_approved_baseline": True,
+            "previous_snapshot_id": previous_snapshot_id,
+            "previous_approved_snapshot_id": previous_snapshot_id,
+            "approval_required": False,
+            "approval_status": "APPROVED",
+            "approval_type": None,
+            "approval_decision": "APPROVED",
+            "workflow_status": "IN_PROGRESS"
         })
 
-        print(
-            "\nAnalyst approval is required before continuing "
-            "without a previous baseline."
-        )
+        print_section("PREVIOUS APPROVED BASELINE")
+
+        print("Baseline source: Snapshot history")
+        print("Latest approved snapshot:", previous_snapshot_id)
+
+        print("\nApproved baseline selected successfully.")
 
         return state
 
+    # PRIORITY 3: No approved baseline
+
     state.update({
-        "previous_approved_snapshot_id": previous_snapshot_id,
-        "approval_required": False,
-        "approval_status": "APPROVED",
-        "approval_type": None,
-        "approval_decision": "APPROVED"
+        "has_approved_baseline": False,
+        "baseline_snapshot": None,
+        "baseline_schema": [],
+        "previous_snapshot_id": None,
+        "previous_approved_snapshot_id": None,
+        "previous_approved_schema": [],
+        "approval_required": True,
+        "approval_status": "PENDING",
+        "approval_type": "FIRST_SNAPSHOT_BASELINE",
+        "workflow_status": "WAITING_FOR_APPROVAL",
+        "current_agent": "HUMAN_REVIEW",
+        "next_agent": ""
     })
 
-    print("\nApproved baseline selected automatically.")
+    print_section("PREVIOUS APPROVED BASELINE")
+
+    print("Latest approved snapshot: None")
+    print("\nNo approved baseline exists for this dataset.")
+
+    print(
+        "\nAnalyst approval is required before continuing "
+        "without a previous baseline."
+    )
 
     return state
 
@@ -828,11 +954,33 @@ def handle_previous_snapshot_approval(state):
 
 def resolve_first_baseline_approval(state):
     """
-    Ask the Human Review Agent for approval to continue when no
-    previous approved snapshot exists.
-
-    This approval does NOT approve the new snapshot itself.
+    Approval to continue when no previous approved snapshot exists.
+    This does not approve the new snapshot itself.
     """
+
+    existing_baseline = extract_baseline_from_state(state)
+
+    if existing_baseline:
+
+        print(
+            "\nAn approved baseline already exists. "
+            "First-baseline approval is not required."
+        )
+
+        state.update({
+            "has_approved_baseline": True,
+            "baseline_snapshot": existing_baseline["snapshot"],
+            "baseline_schema": existing_baseline["schema"],
+            "previous_snapshot_id": existing_baseline["snapshot_id"],
+            "previous_approved_snapshot_id": existing_baseline["snapshot_id"],
+            "previous_approved_schema": existing_baseline["schema"],
+            "approval_required": False,
+            "approval_status": "APPROVED",
+            "approval_type": None,
+            "workflow_status": "IN_PROGRESS"
+        })
+
+        return state
 
     if (
         state.get("approval_type") != "FIRST_SNAPSHOT_BASELINE"
@@ -958,7 +1106,11 @@ def load_previous_schema(state):
 
     if not previous_snapshot_id:
 
-        state["previous_approved_schema"] = []
+        state.update({
+            "previous_approved_schema": [],
+            "baseline_schema": [],
+            "has_approved_baseline": False
+        })
 
         print(
             "\nNo previous approved schema. "
@@ -967,26 +1119,174 @@ def load_previous_schema(state):
 
         return state
 
-    schema = get_snapshot_schema(previous_snapshot_id)
+    schema = (
+        state.get("baseline_schema")
+        or state.get("previous_approved_schema")
+        or []
+    )
 
-    state["previous_approved_schema"] = schema or []
+    if not schema:
+
+        schema = get_snapshot_schema(
+            previous_snapshot_id
+        ) or []
+
+    if not schema:
+        raise RuntimeError(
+            "An approved baseline snapshot was found, "
+            "but its schema could not be loaded. "
+            "Stopping to avoid treating this as a first snapshot."
+        )
+
+    state.update({
+        "has_approved_baseline": True,
+        "baseline_schema": schema,
+        "previous_approved_schema": schema,
+        "previous_approved_snapshot_id": previous_snapshot_id,
+        "previous_snapshot_id": previous_snapshot_id
+    })
 
     print("\nPrevious approved schema loaded.")
-    print("Columns:", len(schema or []))
+    print("Baseline snapshot:", previous_snapshot_id)
+    print("Columns:", len(schema))
 
     return state
 
 
 # ============================================================
-# 14. OPTIONAL SNAPSHOT BASELINE PROMOTION
+# 14. BUSINESS KEY DISCOVERY AND VALIDATION
+# ============================================================
+
+def run_business_key_workflow(state):
+    """
+    Runs Business Key Agent before Comparison Agent.
+
+    First snapshot:
+        Skip business key discovery because there is no previous
+        snapshot to compare.
+
+    Existing baseline:
+        Discover candidates, validate them, request analyst
+        approval when necessary, and revalidate after approval.
+    """
+
+    previous_snapshot_id = (
+        state.get("previous_approved_snapshot_id")
+        or state.get("previous_snapshot_id")
+    )
+
+    current_snapshot_id = state.get("current_snapshot_id")
+
+    # --------------------------------------------------------
+    # FIRST SNAPSHOT
+    # --------------------------------------------------------
+
+    if not previous_snapshot_id:
+
+        print_section("BUSINESS KEY DISCOVERY SKIPPED")
+
+        print(
+            "No previous approved snapshot exists."
+        )
+
+        print(
+            "Record-level version comparison is not applicable "
+            "for this initial baseline."
+        )
+
+        state.update({
+            "business_key_status": "SKIPPED_INITIAL_BASELINE",
+            "approved_business_key": None,
+            "business_key_columns": [],
+            "business_key_validation_results": {},
+        })
+
+        return state
+
+    if not current_snapshot_id:
+        raise RuntimeError(
+            "Cannot discover business key without a current snapshot."
+        )
+
+    # --------------------------------------------------------
+    # EXISTING BASELINE
+    # --------------------------------------------------------
+
+    print_section("BUSINESS KEY DISCOVERY AND VALIDATION")
+
+    print("Dataset ID:", state.get("dataset_id"))
+    print("Previous snapshot:", previous_snapshot_id)
+    print("Current snapshot:", current_snapshot_id)
+
+    state = run_with_approvals(
+        business_key_agent,
+        "BUSINESS_KEY_AGENT",
+        state
+    )
+
+    if should_pause(state):
+        return state
+
+    if state.get("workflow_status") == "FAILED":
+        return state
+
+    # --------------------------------------------------------
+    # REQUIRE VALIDATED KEY
+    # --------------------------------------------------------
+
+    business_key_status = str(
+        state.get("business_key_status", "")
+    ).upper()
+
+    if business_key_status != "VALIDATED":
+
+        raise RuntimeError(
+            "Comparison blocked: Business Key Agent did not "
+            "confirm a validated business key. "
+            f"Current status: {business_key_status or 'MISSING'}"
+        )
+
+    approved_key = (
+        state.get("approved_business_key")
+        or state.get("business_key_columns")
+    )
+
+    if isinstance(approved_key, str):
+        approved_key = [approved_key]
+
+    if not isinstance(approved_key, (list, tuple)):
+        raise RuntimeError(
+            "Business Key Agent returned an invalid approved key."
+        )
+
+    approved_key = [
+        str(column).strip()
+        for column in approved_key
+        if column is not None and str(column).strip()
+    ]
+
+    if not approved_key:
+        raise RuntimeError(
+            "Business Key Agent did not provide approved key columns."
+        )
+
+    state["approved_business_key"] = approved_key
+    state["business_key_columns"] = approved_key
+
+    print("\nBusiness key successfully validated.")
+    print("Approved business key:", approved_key)
+
+    return state
+
+
+# ============================================================
+# 15. OPTIONAL SNAPSHOT BASELINE PROMOTION
 # ============================================================
 
 def promote_current_snapshot(state):
     """
     Promote the current snapshot only after the pipeline has
     completed successfully and the analyst explicitly approves.
-
-    A first-baseline approval is not the same as snapshot approval.
     """
 
     snapshot_id = state.get("current_snapshot_id")
@@ -1041,7 +1341,7 @@ def promote_current_snapshot(state):
 
 
 # ============================================================
-# 15. DISPLAY FINAL RESULT
+# 16. DISPLAY FINAL RESULT
 # ============================================================
 
 def display_final_result(state):
@@ -1058,6 +1358,9 @@ def display_final_result(state):
             "Previous approved snapshot ID",
             "previous_approved_snapshot_id"
         ),
+        ("Has approved baseline", "has_approved_baseline"),
+        ("Business key status", "business_key_status"),
+        ("Approved business key", "approved_business_key"),
         ("Workflow status", "workflow_status"),
         ("Current agent", "current_agent"),
         ("Next agent", "next_agent"),
@@ -1073,6 +1376,9 @@ def display_final_result(state):
 
     print("\nQuality results:")
     pprint(state.get("quality_results", {}))
+
+    print("\nBusiness key validation results:")
+    pprint(state.get("business_key_validation_results", {}))
 
     print("\nComparison result:")
     pprint(state.get("comparison_result", {}))
@@ -1093,7 +1399,7 @@ def display_final_result(state):
 
 
 # ============================================================
-# 16. MAIN WORKFLOW
+# 17. MAIN WORKFLOW
 # ============================================================
 
 def main():
@@ -1165,8 +1471,6 @@ def main():
                 display_final_result(state)
                 return state
 
-            # A local file must be staged after approval.
-
             if state.get("source_type") == "FILE_UPLOAD":
 
                 state = stage_local_file(state)
@@ -1174,8 +1478,6 @@ def main():
                 if state.get("workflow_status") == "FAILED":
                     display_final_result(state)
                     return state
-
-                # Re-ingest the newly staged Databricks table.
 
                 state = run_agent(
                     ingestion_agent,
@@ -1186,8 +1488,6 @@ def main():
                 if should_pause(state):
                     display_final_result(state)
                     return state
-
-            # Register the new dataset or assign the approved one.
 
             state = run_agent(
                 dataset_agent,
@@ -1229,8 +1529,6 @@ def main():
         ):
 
             state = resolve_first_baseline_approval(state)
-
-        # Stop if analyst rejected or approval is still pending.
 
         if should_pause(state):
             display_final_result(state)
@@ -1274,6 +1572,10 @@ def main():
             display_final_result(state)
             return state
 
+        if state.get("workflow_status") == "FAILED":
+            display_final_result(state)
+            return state
+
         # ----------------------------------------------------
         # STEP 11: QUALITY
         # ----------------------------------------------------
@@ -1288,22 +1590,79 @@ def main():
             display_final_result(state)
             return state
 
+        if state.get("workflow_status") == "FAILED":
+            display_final_result(state)
+            return state
+
         # ----------------------------------------------------
-        # STEP 12: COMPARISON
+        # STEP 12: BUSINESS KEY DISCOVERY AND VALIDATION
         # ----------------------------------------------------
 
-        state = run_with_approvals(
-            comparison_agent,
-            "COMPARISON_AGENT",
-            state
-        )
+        state = run_business_key_workflow(state)
 
         if should_pause(state):
             display_final_result(state)
             return state
 
+        if state.get("workflow_status") == "FAILED":
+            display_final_result(state)
+            return state
+
         # ----------------------------------------------------
-        # STEP 13: IMPACT ANALYSIS
+        # STEP 13: COMPARISON
+        # ----------------------------------------------------
+
+        if (
+            state.get("business_key_status")
+            == "SKIPPED_INITIAL_BASELINE"
+        ):
+
+            print_section("COMPARISON SKIPPED")
+
+            print(
+                "This is the initial baseline. "
+                "There is no previous snapshot for version comparison."
+            )
+
+            state["comparison_result"] = {
+                "status": "SKIPPED_INITIAL_BASELINE",
+                "message": (
+                    "Record-level comparison is not applicable "
+                    "without a previous approved snapshot."
+                )
+            }
+
+            state["comparison_status"] = (
+                "SKIPPED_INITIAL_BASELINE"
+            )
+
+        else:
+
+            if (
+                state.get("business_key_status")
+                != "VALIDATED"
+            ):
+                raise RuntimeError(
+                    "Comparison blocked because no validated "
+                    "business key is available."
+                )
+
+            state = run_with_approvals(
+                comparison_agent,
+                "COMPARISON_AGENT",
+                state
+            )
+
+            if should_pause(state):
+                display_final_result(state)
+                return state
+
+            if state.get("workflow_status") == "FAILED":
+                display_final_result(state)
+                return state
+
+        # ----------------------------------------------------
+        # STEP 14: IMPACT ANALYSIS
         # ----------------------------------------------------
 
         state = run_agent(
@@ -1316,8 +1675,12 @@ def main():
             display_final_result(state)
             return state
 
+        if state.get("workflow_status") == "FAILED":
+            display_final_result(state)
+            return state
+
         # ----------------------------------------------------
-        # STEP 14: REPORT
+        # STEP 15: REPORT
         # ----------------------------------------------------
 
         state = run_agent(
@@ -1330,8 +1693,12 @@ def main():
             display_final_result(state)
             return state
 
+        if state.get("workflow_status") == "FAILED":
+            display_final_result(state)
+            return state
+
         # ----------------------------------------------------
-        # STEP 15: ISSUE MANAGEMENT
+        # STEP 16: ISSUE MANAGEMENT
         # ----------------------------------------------------
 
         state = run_with_approvals(
@@ -1349,13 +1716,13 @@ def main():
             return state
 
         # ----------------------------------------------------
-        # STEP 16: OPTIONAL BASELINE PROMOTION
+        # STEP 17: OPTIONAL BASELINE PROMOTION
         # ----------------------------------------------------
 
         state = promote_current_snapshot(state)
 
         # ----------------------------------------------------
-        # STEP 17: FINAL RESULT
+        # STEP 18: FINAL RESULT
         # ----------------------------------------------------
 
         display_final_result(state)
@@ -1386,7 +1753,7 @@ def main():
 
 
 # ============================================================
-# 17. APPLICATION ENTRY POINT
+# 18. APPLICATION ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":

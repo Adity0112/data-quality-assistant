@@ -3,11 +3,16 @@ from langgraph.graph import StateGraph, START, END
 
 from agent.state import WorkflowState
 
-# Import all specialist agents
+
+# ============================================================
+# IMPORT SPECIALIST AGENTS
+# ============================================================
+
 from agent.ingestion_agent import ingestion_agent
 from agent.dataset_agent import dataset_agent
 from agent.schema_mapping_agent import schema_mapping_agent
 from agent.quality_agent import quality_agent
+from agent.business_key_agent import business_key_agent
 from agent.comparison_agent import comparison_agent
 from agent.impact_agent import impact_agent
 from agent.report_agent import report_agent
@@ -23,17 +28,20 @@ AGENT_NODES = {
     "DATASET_AGENT": "dataset",
     "SCHEMA_MAPPING_AGENT": "schema_mapping",
     "QUALITY_AGENT": "quality",
+    "BUSINESS_KEY_AGENT": "business_key",
     "COMPARISON_AGENT": "comparison",
     "IMPACT_AGENT": "impact",
     "REPORT_AGENT": "report",
     "ISSUE_AGENT": "issue",
 }
 
+
 AGENT_FUNCTIONS = {
     "ingestion": ingestion_agent,
     "dataset": dataset_agent,
     "schema_mapping": schema_mapping_agent,
     "quality": quality_agent,
+    "business_key": business_key_agent,
     "comparison": comparison_agent,
     "impact": impact_agent,
     "report": report_agent,
@@ -42,18 +50,18 @@ AGENT_FUNCTIONS = {
 
 
 # ============================================================
-# 2. ENTRY NODE
+# 2. SUPERVISOR ENTRY NODE
 # ============================================================
 
 def supervisor_entry(state: WorkflowState):
     """
-    Determines where the workflow should start.
+    Determines where workflow execution should begin.
 
     New workflow:
         INGESTION_AGENT
 
     Resumed workflow:
-        The agent specified by next_agent.
+        Agent specified by next_agent.
     """
 
     next_agent = state.get("next_agent")
@@ -74,7 +82,7 @@ def supervisor_entry(state: WorkflowState):
 
 
 # ============================================================
-# 3. ROUTING FUNCTION
+# 3. WORKFLOW ROUTING
 # ============================================================
 
 def route_workflow(state: WorkflowState):
@@ -82,8 +90,8 @@ def route_workflow(state: WorkflowState):
     Routes execution to the next specialist agent.
 
     Stops when:
-        - Approval is pending.
-        - An error occurs.
+        - Human approval is pending.
+        - Workflow fails.
         - Workflow is completed.
     """
 
@@ -101,7 +109,10 @@ def route_workflow(state: WorkflowState):
     if not next_agent:
         return END
 
-    return AGENT_NODES.get(next_agent, END)
+    if next_agent not in AGENT_NODES:
+        return END
+
+    return AGENT_NODES[next_agent]
 
 
 # ============================================================
@@ -112,13 +123,12 @@ def create_supervisor_graph():
 
     workflow = StateGraph(WorkflowState)
 
-    # Entry node
     workflow.add_node(
         "supervisor_entry",
         supervisor_entry
     )
 
-    # Specialist agent nodes
+    # Register specialist agents.
     for node_name, agent_function in AGENT_FUNCTIONS.items():
 
         workflow.add_node(
@@ -126,13 +136,12 @@ def create_supervisor_graph():
             agent_function
         )
 
-    # Start
     workflow.add_edge(
         START,
         "supervisor_entry"
     )
 
-    # Entry routing
+    # Supervisor entry routing.
     workflow.add_conditional_edges(
         "supervisor_entry",
         route_workflow,
@@ -145,7 +154,7 @@ def create_supervisor_graph():
         }
     )
 
-    # Every specialist returns control to the router
+    # Each agent returns control to the router.
     for node_name in AGENT_FUNCTIONS:
 
         workflow.add_conditional_edges(
@@ -175,9 +184,8 @@ supervisor = create_supervisor_graph()
 # ============================================================
 
 def run_supervisor(initial_state: dict):
-
     """
-    Starts a new workflow.
+    Starts a new NEXUS AI workflow.
     """
 
     return supervisor.invoke(initial_state)
@@ -201,8 +209,10 @@ APPROVAL_RESUME_AGENTS = {
 
     "INITIAL_SCHEMA_APPROVAL": "QUALITY_AGENT",
 
-    "BUSINESS_KEY": "COMPARISON_AGENT",
+    # Revalidate the analyst-selected key.
+    "BUSINESS_KEY": "BUSINESS_KEY_AGENT",
 
+    # Insert only after explicit approval.
     "ISSUE_INSERTION": "ISSUE_AGENT",
 }
 
@@ -211,22 +221,13 @@ APPROVAL_RESUME_AGENTS = {
 # 8. EXTRACT ANALYST-APPROVED BUSINESS KEY
 # ============================================================
 
-def extract_approved_business_key(state: dict) -> list[str]:
+def extract_approved_business_key(
+    state: dict
+) -> list[str]:
     """
-    Extracts the business key explicitly approved by the analyst.
+    Extracts the complete analyst-approved business key.
 
-    It does NOT automatically accept an LLM recommendation.
-
-    Supported locations:
-        state["approved_business_key"]
-
-        state["business_key_approval_decision"]["approved_key"]
-
-        state["business_key_approval_decision"]["selected_option"]
-
-        state["approval_request"]["approved_key"]
-
-        state["approval_request"]["selected_option"]
+    Supports single-column and composite keys.
     """
 
     decision = (
@@ -237,7 +238,6 @@ def extract_approved_business_key(state: dict) -> list[str]:
         state.get("approval_request") or {}
     )
 
-    # Check possible analyst-approved values.
     approved_key = (
         state.get("approved_business_key")
         or decision.get("approved_key")
@@ -256,54 +256,139 @@ def extract_approved_business_key(state: dict) -> list[str]:
             "The analyst must select and approve a business key."
         )
 
-    approved_key = [
-        str(column).strip()
-        for column in approved_key
-        if column is not None and str(column).strip()
-    ]
+    normalized_key = []
 
-    if not approved_key:
+    for column in approved_key:
+
+        if not isinstance(column, str):
+            raise ValueError(
+                "Business key contains an invalid column value."
+            )
+
+        column = column.strip()
+
+        if column and column not in normalized_key:
+            normalized_key.append(column)
+
+    if not normalized_key:
         raise ValueError(
             "No business key was approved by the analyst."
         )
 
-    if len(approved_key) != len(set(approved_key)):
+    if len(normalized_key) != len(approved_key):
         raise ValueError(
-            "The approved business key contains duplicate column names."
+            "Business key contains empty or duplicate column names."
         )
+
+    return normalized_key
+
+
+# ============================================================
+# 9. VALIDATE BUSINESS KEY APPROVAL
+# ============================================================
+
+def validate_business_key_approval(
+    approved_state: dict
+) -> list[str]:
+    """
+    Ensures the business key was explicitly approved
+    by the analyst before resuming the workflow.
+    """
+
+    decision = (
+        approved_state.get(
+            "business_key_approval_decision"
+        ) or {}
+    )
+
+    if decision.get("approved") is not True:
+        raise ValueError(
+            "Business key approval decision is missing or invalid."
+        )
+
+    if approved_state.get("business_key_approved") is not True:
+        raise ValueError(
+            "Business key has not been explicitly approved."
+        )
+
+    if not approved_state.get("approved_by"):
+        raise ValueError(
+            "Analyst identity is required for business-key approval."
+        )
+
+    approved_key = extract_approved_business_key(
+        approved_state
+    )
 
     return approved_key
 
 
 # ============================================================
-# 9. RESUME AFTER ANALYST APPROVAL
+# 10. VALIDATE ISSUE INSERTION APPROVAL
 # ============================================================
 
-def resume_supervisor(approved_state: dict):
-
+def validate_issue_insertion_approval(
+    approved_state: dict
+) -> None:
     """
-    Resumes a paused workflow after an explicit analyst decision.
-
-    For BUSINESS_KEY:
-        1. Reads the analyst-approved key.
-        2. Saves it in approved_business_key.
-        3. Routes back to COMPARISON_AGENT.
-        4. Python validates the approved key again.
-
-    For ISSUE_INSERTION:
-        Explicit insertion approval and analyst identity
-        are mandatory.
+    Issue insertion requires explicit analyst approval.
     """
 
-    # Do not modify the original dictionary supplied by the caller.
+    if approved_state.get(
+        "issue_insertion_approved"
+    ) is not True:
+
+        raise ValueError(
+            "Issue insertion has not been explicitly approved."
+        )
+
+    if not approved_state.get("approved_by"):
+        raise ValueError(
+            "Analyst identity is required for issue insertion."
+        )
+
+    if not approved_state.get("issue_records"):
+        raise ValueError(
+            "There are no issue records available for insertion."
+        )
+
+
+# ============================================================
+# 11. RESUME AFTER ANALYST APPROVAL
+# ============================================================
+
+def resume_supervisor(
+    approved_state: dict
+):
+    """
+    Resumes a paused NEXUS AI workflow after approval.
+
+    BUSINESS_KEY:
+        1. Verify analyst approval.
+        2. Extract approved single/composite key.
+        3. Mark key as pending revalidation.
+        4. Route to Business Key Agent.
+        5. Business Key Agent revalidates both snapshots.
+        6. Comparison runs only after successful validation.
+
+    ISSUE_INSERTION:
+        1. Verify explicit analyst approval.
+        2. Verify analyst identity.
+        3. Verify issue records exist.
+        4. Route to Issue Agent.
+    """
+
     approved_state = dict(approved_state)
+
+    # --------------------------------------------------------
+    # VERIFY APPROVAL
+    # --------------------------------------------------------
 
     approval_status = (
         approved_state.get("approval_status") or ""
     ).upper()
 
     if approval_status != "APPROVED":
-
         raise ValueError(
             "Cannot resume workflow: explicit analyst approval "
             "is required."
@@ -312,7 +397,6 @@ def resume_supervisor(approved_state: dict):
     approval_type = approved_state.get("approval_type")
 
     if not approval_type:
-
         raise ValueError(
             "Cannot resume workflow: approval_type is missing."
         )
@@ -322,7 +406,6 @@ def resume_supervisor(approved_state: dict):
     )
 
     if not next_agent:
-
         raise ValueError(
             f"Unsupported approval type: {approval_type}"
         )
@@ -333,16 +416,25 @@ def resume_supervisor(approved_state: dict):
 
     if approval_type == "BUSINESS_KEY":
 
-        approved_key = extract_approved_business_key(
+        approved_key = validate_business_key_approval(
             approved_state
         )
 
-        # Save the analyst-approved key.
         approved_state["approved_business_key"] = (
             approved_key
         )
 
-        # Save a consistent approval decision.
+        approved_state["business_key_columns"] = (
+            approved_key
+        )
+
+        approved_state["business_key_approved"] = True
+
+        # Force the Business Key Agent to revalidate.
+        approved_state["business_key_status"] = (
+            "PENDING_REVALIDATION"
+        )
+
         decision = dict(
             approved_state.get(
                 "business_key_approval_decision"
@@ -359,7 +451,6 @@ def resume_supervisor(approved_state: dict):
             "business_key_approval_decision"
         ] = decision
 
-        # Update the active approval request.
         request = dict(
             approved_state.get("approval_request") or {}
         )
@@ -373,29 +464,19 @@ def resume_supervisor(approved_state: dict):
 
         approved_state["approval_message"] = (
             "Business key approved by analyst. "
-            "Python will validate the approved key "
-            "before record-level comparison."
+            "Business Key Agent will revalidate the approved key "
+            "on both snapshots before comparison."
         )
 
     # --------------------------------------------------------
     # ISSUE INSERTION APPROVAL
     # --------------------------------------------------------
 
-    if approval_type == "ISSUE_INSERTION":
+    elif approval_type == "ISSUE_INSERTION":
 
-        if approved_state.get(
-            "issue_insertion_approved"
-        ) is not True:
-
-            raise ValueError(
-                "Issue insertion has not been explicitly approved."
-            )
-
-        if not approved_state.get("approved_by"):
-
-            raise ValueError(
-                "Analyst identity is required for issue insertion."
-            )
+        validate_issue_insertion_approval(
+            approved_state
+        )
 
     # --------------------------------------------------------
     # RESUME WORKFLOW
@@ -409,4 +490,10 @@ def resume_supervisor(approved_state: dict):
 
     approved_state["approval_status"] = "APPROVED"
 
-    return supervisor.invoke(approved_state)
+    # --------------------------------------------------------
+    # EXECUTE RESUMED WORKFLOW
+    # --------------------------------------------------------
+
+    return supervisor.invoke(
+        approved_state
+    )

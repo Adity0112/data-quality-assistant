@@ -7,38 +7,70 @@ from pipeline.snapshot_manager import (
     validate_same_table_snapshots
 )
 
+from pipeline.ingestion import get_full_table_name
+
 
 # ==================================================
-# 1. VALIDATE SNAPSHOT INPUTS
+# 1. SOURCE TABLE NORMALIZATION
+# ==================================================
+
+def normalize_source_table(source_table):
+    """
+    Normalize simple and fully qualified Databricks table names.
+    """
+
+    if not isinstance(source_table, str) or not source_table.strip():
+        raise ValueError("Source table name is required.")
+
+    parts = [
+        part.strip().strip("`")
+        for part in source_table.strip().split(".")
+    ]
+
+    if len(parts) == 1:
+        full_name = get_full_table_name(parts[0])
+
+        parts = [
+            part.strip().strip("`")
+            for part in full_name.split(".")
+        ]
+
+    if len(parts) != 3:
+        raise ValueError(
+            f"Invalid source table identifier: {source_table}"
+        )
+
+    return ".".join(parts).lower()
+
+
+def source_tables_match(first_table, second_table):
+    return (
+        normalize_source_table(first_table)
+        == normalize_source_table(second_table)
+    )
+
+
+# ==================================================
+# 2. VALIDATE SNAPSHOT INPUTS
 # ==================================================
 
 def validate_comparison_inputs(state):
-    """
-    Validate snapshot IDs.
 
-    A previous snapshot is optional for the first version
-    of a newly registered dataset.
-    """
+    current_snapshot_id = state.get("current_snapshot_id")
 
-    current_snapshot_id = state.get(
-        "current_snapshot_id"
-    )
-
-    previous_snapshot_id = state.get(
-        "previous_approved_snapshot_id"
+    previous_snapshot_id = (
+        state.get("previous_approved_snapshot_id")
+        or state.get("previous_snapshot_id")
     )
 
     if not current_snapshot_id:
-        raise ValueError(
-            "Current snapshot ID is required."
-        )
+        raise ValueError("Current snapshot ID is required.")
 
     current_snapshot_id = validate_snapshot_id(
         current_snapshot_id
     )
 
     if previous_snapshot_id:
-
         previous_snapshot_id = validate_snapshot_id(
             previous_snapshot_id
         )
@@ -52,7 +84,7 @@ def validate_comparison_inputs(state):
 
 
 # ==================================================
-# 2. VALIDATE DATASET AND APPROVAL STATUS
+# 3. VALIDATE DATASET AND SNAPSHOT APPROVAL
 # ==================================================
 
 def validate_snapshot_dataset(
@@ -61,45 +93,40 @@ def validate_snapshot_dataset(
     expected_dataset_id=None,
     expected_source_table=None
 ):
-    """
-    Confirm both snapshots belong to the same logical dataset.
 
-    Previous snapshot must be APPROVED.
-    Current snapshot may be PENDING_APPROVAL.
-    """
+    current_info = get_snapshot_info(current_snapshot_id)
 
-    current_info = get_snapshot_info(
-        current_snapshot_id
-    )
-
-    # Validate current snapshot dataset identity.
     if (
         expected_dataset_id
         and current_info["dataset_id"] != expected_dataset_id
     ):
         raise ValueError(
-            "Current snapshot does not belong to the "
-            "expected registered dataset."
+            "Current snapshot does not belong to the expected dataset."
         )
 
     if (
         expected_source_table
-        and current_info["source_table"] != expected_source_table
+        and not source_tables_match(
+            current_info["source_table"],
+            expected_source_table
+        )
     ):
         raise ValueError(
             "Current snapshot source table does not match "
             "the expected source table."
         )
 
-    if str(current_info.get("approval_status", "")).upper() == "REJECTED":
+    current_status = str(
+        current_info.get("approval_status", "")
+    ).strip().upper()
+
+    if current_status == "REJECTED":
         raise ValueError(
-            "Current snapshot has been rejected and cannot "
-            "be compared."
+            "Current snapshot has been rejected."
         )
 
     # First snapshot: no previous baseline.
     if not previous_snapshot_id:
-
         return {
             "dataset_id": current_info["dataset_id"],
             "source_table": current_info["source_table"],
@@ -107,51 +134,49 @@ def validate_snapshot_dataset(
             "current_snapshot": current_info
         }
 
-    previous_info = get_snapshot_info(
-        previous_snapshot_id
-    )
+    previous_info = get_snapshot_info(previous_snapshot_id)
 
     snapshot_information = validate_same_table_snapshots(
         previous_snapshot_id,
         current_snapshot_id
     )
 
-    # Validate dataset identity.
     if (
         expected_dataset_id
         and snapshot_information["dataset_id"] != expected_dataset_id
     ):
         raise ValueError(
-            "Snapshot dataset ID does not match the "
-            "registered dataset ID."
+            "Snapshot dataset ID does not match the registered dataset."
         )
 
-    # Validate previous snapshot source table too.
     if (
         expected_source_table
-        and previous_info["source_table"] != expected_source_table
+        and not source_tables_match(
+            previous_info["source_table"],
+            expected_source_table
+        )
     ):
         raise ValueError(
             "Previous snapshot source table does not match "
             "the expected source table."
         )
 
-    if (
-        previous_info["source_table"]
-        != current_info["source_table"]
+    if not source_tables_match(
+        previous_info["source_table"],
+        current_info["source_table"]
     ):
         raise ValueError(
-            "Previous and current snapshots belong to "
-            "different source tables."
+            "Previous and current snapshots belong to different tables."
         )
 
-    # Previous snapshot must be approved.
-    if str(previous_info.get("approval_status", "")).upper() != "APPROVED":
+    previous_status = str(
+        previous_info.get("approval_status", "")
+    ).strip().upper()
 
+    if previous_status != "APPROVED":
         raise ValueError(
-            "Previous snapshot is not approved. "
-            "Only an APPROVED snapshot can be used "
-            "as the comparison baseline."
+            "Previous snapshot is not APPROVED. "
+            "Only an approved snapshot can be used as a baseline."
         )
 
     return {
@@ -163,7 +188,7 @@ def validate_snapshot_dataset(
 
 
 # ==================================================
-# 3. CREATE COMPARISON FINDING
+# 4. CREATE COMPARISON FINDING
 # ==================================================
 
 def create_comparison_finding(
@@ -172,9 +197,6 @@ def create_comparison_finding(
     message,
     details=None
 ):
-    """
-    Create a consistent comparison finding.
-    """
 
     return {
         "check_name": check_name,
@@ -185,276 +207,143 @@ def create_comparison_finding(
 
 
 # ==================================================
-# 4. BUILD FINDINGS FROM COMPARISON RESULTS
+# 5. BUILD COMPARISON FINDINGS
 # ==================================================
 
 def build_comparison_findings(comparison_result):
-    """
-    Convert comparison results into structured findings.
-    """
 
     findings = []
 
     column_comparison = comparison_result.get(
-        "column_comparison",
-        {}
+        "column_comparison", {}
     )
 
     datatype_comparison = comparison_result.get(
-        "datatype_comparison",
-        {}
+        "datatype_comparison", {}
     )
 
     row_comparison = comparison_result.get(
-        "row_comparison",
-        {}
+        "row_comparison", {}
     )
 
     null_comparison = comparison_result.get(
-        "null_comparison",
-        {}
+        "null_comparison", {}
     )
 
     duplicate_comparison = comparison_result.get(
-        "duplicate_comparison",
-        {}
+        "duplicate_comparison", {}
     )
 
     value_comparison = comparison_result.get(
-        "value_comparison",
-        {}
+        "value_comparison", {}
     )
 
-    # ------------------------------------------
-    # ADDED COLUMNS
-    # ------------------------------------------
-
-    added_columns = column_comparison.get(
-        "added_columns",
-        []
-    )
-
-    if added_columns:
-
+    if column_comparison.get("added_columns"):
         findings.append(
             create_comparison_finding(
-                check_name="COLUMN_ADDITION",
-                status="WARNING",
-                message="New columns were detected.",
-                details={
-                    "added_columns": added_columns
+                "COLUMN_ADDITION",
+                "WARNING",
+                "New columns were detected.",
+                {"added_columns": column_comparison["added_columns"]}
+            )
+        )
+
+    if column_comparison.get("removed_columns"):
+        findings.append(
+            create_comparison_finding(
+                "COLUMN_REMOVAL",
+                "WARNING",
+                "Previously existing columns are missing.",
+                {"removed_columns": column_comparison["removed_columns"]}
+            )
+        )
+
+    if column_comparison.get("renamed_case_columns"):
+        findings.append(
+            create_comparison_finding(
+                "COLUMN_NAME_CHANGE",
+                "WARNING",
+                "Column naming changes were detected.",
+                {
+                    "renamed_case_columns":
+                        column_comparison["renamed_case_columns"]
                 }
             )
         )
 
-    # ------------------------------------------
-    # REMOVED COLUMNS
-    # ------------------------------------------
-
-    removed_columns = column_comparison.get(
-        "removed_columns",
-        []
-    )
-
-    if removed_columns:
-
+    if datatype_comparison.get("changes"):
         findings.append(
             create_comparison_finding(
-                check_name="COLUMN_REMOVAL",
-                status="WARNING",
-                message=(
-                    "Previously existing columns are missing "
-                    "from the current snapshot."
-                ),
-                details={
-                    "removed_columns": removed_columns
-                }
+                "DATA_TYPE_CHANGE",
+                "WARNING",
+                "Data type changes were detected.",
+                {"changes": datatype_comparison["changes"]}
             )
         )
 
-    # ------------------------------------------
-    # COLUMN NAME CASE CHANGES
-    # ------------------------------------------
-
-    renamed_case_columns = column_comparison.get(
-        "renamed_case_columns",
-        []
-    )
-
-    if renamed_case_columns:
-
+    if row_comparison.get("difference", 0) != 0:
         findings.append(
             create_comparison_finding(
-                check_name="COLUMN_NAME_CHANGE",
-                status="WARNING",
-                message="Column naming changes were detected.",
-                details={
-                    "renamed_case_columns": renamed_case_columns
-                }
+                "ROW_COUNT_CHANGE",
+                "WARNING",
+                "The number of rows has changed.",
+                row_comparison
             )
         )
 
-    # ------------------------------------------
-    # DATA TYPE CHANGES
-    # ------------------------------------------
-
-    datatype_changes = datatype_comparison.get(
-        "changes",
-        []
-    )
-
-    if datatype_changes:
-
+    if null_comparison.get("changed_columns"):
         findings.append(
             create_comparison_finding(
-                check_name="DATA_TYPE_CHANGE",
-                status="WARNING",
-                message="Data type changes were detected.",
-                details={
-                    "changes": datatype_changes
-                }
+                "NULL_COUNT_CHANGE",
+                "WARNING",
+                "Null-count changes were detected.",
+                null_comparison
             )
         )
 
-    # ------------------------------------------
-    # ROW COUNT CHANGES
-    # ------------------------------------------
-
-    row_difference = row_comparison.get(
-        "difference",
-        0
-    )
-
-    if row_difference != 0:
-
+    if duplicate_comparison.get("difference", 0) != 0:
         findings.append(
             create_comparison_finding(
-                check_name="ROW_COUNT_CHANGE",
-                status="WARNING",
-                message="The number of rows has changed.",
-                details=row_comparison
+                "DUPLICATE_COUNT_CHANGE",
+                "WARNING",
+                "Duplicate record counts have changed.",
+                duplicate_comparison
             )
         )
 
-    # ------------------------------------------
-    # NULL COUNT CHANGES
-    # ------------------------------------------
+    inserted = value_comparison.get("inserted_records")
 
-    null_changes = null_comparison.get(
-        "changed_columns",
-        []
-    )
-
-    if null_changes:
-
+    if inserted is not None and inserted > 0:
         findings.append(
             create_comparison_finding(
-                check_name="NULL_COUNT_CHANGE",
-                status="WARNING",
-                message="Null-count changes were detected.",
-                details={
-                    "previous_total_nulls": (
-                        null_comparison.get(
-                            "previous_total_nulls",
-                            0
-                        )
-                    ),
-                    "current_total_nulls": (
-                        null_comparison.get(
-                            "current_total_nulls",
-                            0
-                        )
-                    ),
-                    "changed_columns": null_changes
-                }
+                "INSERTED_RECORDS",
+                "WARNING",
+                f"{inserted} new records were detected.",
+                {"inserted_records": inserted}
             )
         )
 
-    # ------------------------------------------
-    # DUPLICATE COUNT CHANGES
-    # ------------------------------------------
+    deleted = value_comparison.get("deleted_records")
 
-    duplicate_difference = duplicate_comparison.get(
-        "difference",
-        0
-    )
-
-    if duplicate_difference != 0:
-
+    if deleted is not None and deleted > 0:
         findings.append(
             create_comparison_finding(
-                check_name="DUPLICATE_COUNT_CHANGE",
-                status="WARNING",
-                message="Duplicate record counts have changed.",
-                details=duplicate_comparison
+                "DELETED_RECORDS",
+                "WARNING",
+                f"{deleted} records were removed.",
+                {"deleted_records": deleted}
             )
         )
 
-    # ------------------------------------------
-    # INSERTED RECORDS
-    # ------------------------------------------
+    modified = value_comparison.get("modified_records")
 
-    inserted_records = value_comparison.get(
-        "inserted_records"
-    )
-
-    if inserted_records is not None and inserted_records > 0:
-
+    if modified is not None and modified > 0:
         findings.append(
             create_comparison_finding(
-                check_name="INSERTED_RECORDS",
-                status="WARNING",
-                message=(
-                    f"{inserted_records} new records were detected."
-                ),
-                details={
-                    "inserted_records": inserted_records
-                }
-            )
-        )
-
-    # ------------------------------------------
-    # DELETED RECORDS
-    # ------------------------------------------
-
-    deleted_records = value_comparison.get(
-        "deleted_records"
-    )
-
-    if deleted_records is not None and deleted_records > 0:
-
-        findings.append(
-            create_comparison_finding(
-                check_name="DELETED_RECORDS",
-                status="WARNING",
-                message=(
-                    f"{deleted_records} records were removed."
-                ),
-                details={
-                    "deleted_records": deleted_records
-                }
-            )
-        )
-
-    # ------------------------------------------
-    # MODIFIED RECORDS
-    # ------------------------------------------
-
-    modified_records = value_comparison.get(
-        "modified_records"
-    )
-
-    if modified_records is not None and modified_records > 0:
-
-        findings.append(
-            create_comparison_finding(
-                check_name="MODIFIED_RECORDS",
-                status="WARNING",
-                message=(
-                    f"{modified_records} records contain "
-                    "changed field values."
-                ),
-                details=value_comparison
+                "MODIFIED_RECORDS",
+                "WARNING",
+                f"{modified} records contain changed field values.",
+                value_comparison
             )
         )
 
@@ -462,21 +351,126 @@ def build_comparison_findings(comparison_result):
 
 
 # ==================================================
-# 5. BUILD BUSINESS KEY APPROVAL REQUEST
+# 6. BUSINESS KEY NORMALIZATION
 # ==================================================
 
-def build_business_key_approval_request(value_comparison):
-    """
-    Prepare structured information for the future LLM.
+def normalize_business_key(key):
 
-    The LLM will recommend a possible business key.
-    The analyst must approve it before record comparison.
+    if key is None:
+        return []
+
+    if isinstance(key, str):
+        key = [key]
+
+    if not isinstance(key, (list, tuple)):
+        return []
+
+    normalized = []
+
+    for item in key:
+
+        if isinstance(item, dict):
+            column = (
+                item.get("column_name")
+                or item.get("name")
+                or item.get("column")
+            )
+        else:
+            column = item
+
+        if isinstance(column, str) and column.strip():
+            normalized.append(column.strip())
+
+    return list(dict.fromkeys(normalized))
+
+
+# ==================================================
+# 7. BUILD BUSINESS KEY APPROVAL REQUEST
+# ==================================================
+
+def build_business_key_approval_request(
+    value_comparison,
+    state=None
+):
     """
+    Build a business-key approval request.
+
+    Retains candidate columns when a selected key is invalid,
+    so the analyst can choose another candidate.
+
+    The selected key is never automatically accepted.
+    """
+
+    state = state or {}
 
     reason_code = value_comparison.get(
         "reason_code",
         "BUSINESS_KEY_MISSING"
     )
+
+    candidates = (
+        value_comparison.get("candidate_columns")
+        or []
+    )
+
+    # Reuse candidates from the previous approval request.
+    if not candidates:
+
+        previous_request = state.get("approval_request") or {}
+
+        candidates = (
+            previous_request.get("candidate_columns")
+            or []
+        )
+
+    # Reuse candidates stored separately in state.
+    if not candidates:
+
+        candidates = (
+            state.get("business_key_candidates")
+            or []
+        )
+
+    # Normalize candidates while preserving their metadata.
+    normalized_candidates = []
+    seen = set()
+
+    for candidate in candidates:
+
+        if isinstance(candidate, dict):
+
+            column_name = (
+                candidate.get("column_name")
+                or candidate.get("name")
+                or candidate.get("column")
+            )
+
+            if not column_name:
+                continue
+
+            normalized_name = str(column_name).strip()
+
+            if normalized_name.lower() in seen:
+                continue
+
+            seen.add(normalized_name.lower())
+            normalized_candidates.append(candidate)
+
+        elif isinstance(candidate, str):
+
+            normalized_name = candidate.strip()
+
+            if not normalized_name:
+                continue
+
+            if normalized_name.lower() in seen:
+                continue
+
+            seen.add(normalized_name.lower())
+
+            normalized_candidates.append({
+                "column_name": normalized_name
+            })
 
     return {
         "approval_type": "BUSINESS_KEY",
@@ -485,13 +479,9 @@ def build_business_key_approval_request(value_comparison):
             "message",
             "Business key review is required."
         ),
-        "candidate_columns": value_comparison.get(
-            "candidate_columns",
-            []
-        ),
-        "key_columns": value_comparison.get(
-            "key_columns",
-            []
+        "candidate_columns": normalized_candidates,
+        "key_columns": normalize_business_key(
+            value_comparison.get("key_columns")
         ),
         "llm_recommendation_required": True,
         "analyst_approval_required": True,
@@ -500,24 +490,22 @@ def build_business_key_approval_request(value_comparison):
 
 
 # ==================================================
-# 6. MAIN COMPARISON AGENT
+# 8. MAIN COMPARISON AGENT
 # ==================================================
 
 def comparison_agent(state):
     """
     Comparison Agent responsibilities:
 
-    1. Validate current and previous snapshots.
-    2. Verify logical dataset identity.
-    3. Compare schema, datatypes, row counts,
-       null counts and duplicate counts.
-    4. Compare inserted, deleted and modified records
-       when an approved business key is available.
-    5. Request LLM recommendation and analyst approval
-       when the business key is missing or invalid.
-    6. Pass completed comparison findings to impact analysis.
+    1. Validate snapshots.
+    2. Verify dataset identity.
+    3. Compare schema and data-quality metadata.
+    4. Validate the approved business key.
+    5. Compare records using Databricks SQL.
+    6. Request analyst approval if the key is missing or invalid.
+    7. Pass completed results to Impact Agent.
 
-    This agent does not modify snapshot data.
+    Full table processing remains in Databricks.
     """
 
     try:
@@ -530,23 +518,18 @@ def comparison_agent(state):
             validate_comparison_inputs(state)
         )
 
-        dataset_id = state.get(
-            "dataset_id"
-        )
+        dataset_id = state.get("dataset_id")
 
         if not dataset_id:
             raise ValueError(
                 "Dataset ID is required for comparison."
             )
 
-        expected_source_table = state.get(
-            "table_name"
+        expected_source_table = (
+            state.get("full_table_name")
+            or state.get("table_name")
+            or state.get("source_name")
         )
-
-        if not expected_source_table:
-            expected_source_table = state.get(
-                "source_name"
-            )
 
         # ------------------------------------------
         # STEP 2: VALIDATE SNAPSHOT INFORMATION
@@ -560,7 +543,7 @@ def comparison_agent(state):
         )
 
         # ------------------------------------------
-        # STEP 3: HANDLE FIRST SNAPSHOT
+        # STEP 3: FIRST SNAPSHOT
         # ------------------------------------------
 
         if not previous_snapshot_id:
@@ -574,29 +557,25 @@ def comparison_agent(state):
                 ),
                 "dataset_id": dataset_id,
                 "current_snapshot_id": current_snapshot_id,
-                "source_table": snapshot_information[
-                    "source_table"
-                ]
+                "source_table": snapshot_information["source_table"]
             }
 
             first_finding = create_comparison_finding(
-                check_name="INITIAL_SNAPSHOT",
-                status="WARNING",
-                message=(
+                "INITIAL_SNAPSHOT",
+                "WARNING",
+                (
                     "Initial dataset version recorded. "
                     "Future versions will be compared against "
                     "an approved baseline."
                 ),
-                details=first_snapshot_result
+                first_snapshot_result
             )
 
-            existing_findings = state.get(
-                "findings",
-                []
-            ) or []
+            existing_findings = state.get("findings") or []
 
             return {
                 "comparison_results": first_snapshot_result,
+                "comparison_result": first_snapshot_result,
                 "comparison_status": "FIRST_SNAPSHOT",
                 "comparison_findings": [first_finding],
                 "findings": existing_findings + [first_finding],
@@ -614,9 +593,19 @@ def comparison_agent(state):
         # STEP 4: GET APPROVED BUSINESS KEY
         # ------------------------------------------
 
-        key_columns = state.get(
-            "approved_business_key"
+        key_columns = normalize_business_key(
+            state.get("approved_business_key")
+            or state.get("business_key_columns")
         )
+
+        # Do not reuse a rejected or pending key decision.
+        if (
+            state.get("business_key_approved") is False
+            or str(
+                state.get("business_key_approval_status", "")
+            ).upper() == "REJECTED"
+        ):
+            key_columns = []
 
         # ------------------------------------------
         # STEP 5: COMPARE SNAPSHOTS
@@ -625,51 +614,55 @@ def comparison_agent(state):
         comparison_result = compare_snapshot_versions(
             previous_snapshot_id=previous_snapshot_id,
             current_snapshot_id=current_snapshot_id,
-            key_columns=key_columns
+            key_columns=key_columns or None
         )
 
         # ------------------------------------------
-        # STEP 6: BUILD COMPARISON FINDINGS
+        # STEP 6: BUILD FINDINGS
         # ------------------------------------------
 
         comparison_findings = build_comparison_findings(
             comparison_result
         )
 
-        # ------------------------------------------
-        # STEP 7: CHECK BUSINESS KEY STATUS
-        # ------------------------------------------
-
         value_comparison = comparison_result.get(
             "value_comparison",
             {}
         )
 
+        # ------------------------------------------
+        # STEP 7: BUSINESS KEY REVIEW
+        # ------------------------------------------
+
         if value_comparison.get("status") == "REVIEW_REQUIRED":
 
             approval_request = build_business_key_approval_request(
-                value_comparison
+                value_comparison,
+                state
             )
 
             review_finding = create_comparison_finding(
-                check_name="BUSINESS_KEY_REVIEW",
-                status="REVIEW_REQUIRED",
-                message=approval_request["message"],
-                details=approval_request
+                "BUSINESS_KEY_REVIEW",
+                "REVIEW_REQUIRED",
+                approval_request["message"],
+                approval_request
             )
 
             comparison_findings.append(review_finding)
 
-            existing_findings = state.get(
-                "findings",
-                []
-            ) or []
+            existing_findings = state.get("findings") or []
+
+            # Keep the candidates in a separate persistent state field.
+            candidate_columns = approval_request["candidate_columns"]
 
             return {
                 "comparison_results": comparison_result,
+                "comparison_result": comparison_result,
                 "comparison_status": "REVIEW_REQUIRED",
                 "comparison_findings": comparison_findings,
                 "findings": existing_findings + comparison_findings,
+
+                "business_key_candidates": candidate_columns,
 
                 "approval_required": True,
                 "approval_type": "BUSINESS_KEY",
@@ -677,10 +670,10 @@ def comparison_agent(state):
                 "approval_request": approval_request,
 
                 "approval_message": (
-                    "The business key is missing or invalid. "
-                    "The LLM must recommend a suitable key, "
-                    "and the analyst must approve it before "
-                    "record-level comparison can continue."
+                    "The selected business key is missing or invalid. "
+                    "Select another candidate and approve it. "
+                    "The key must pass uniqueness and null validation "
+                    "in both snapshots."
                 ),
 
                 "workflow_status": "WAITING_FOR_APPROVAL",
@@ -690,25 +683,25 @@ def comparison_agent(state):
             }
 
         # ------------------------------------------
-        # STEP 8: HANDLE EMPTY DATASETS
+        # STEP 8: EMPTY DATASETS
         # ------------------------------------------
 
         if comparison_result.get("status") == "EMPTY_DATASETS":
 
             comparison_findings.append(
                 create_comparison_finding(
-                    check_name="EMPTY_DATASETS",
-                    status="WARNING",
-                    message=(
+                    "EMPTY_DATASETS",
+                    "WARNING",
+                    (
                         "Both snapshot versions are empty. "
                         "Record-level comparison was not possible."
                     ),
-                    details=comparison_result
+                    comparison_result
                 )
             )
 
         # ------------------------------------------
-        # STEP 9: FINAL COMPARISON STATUS
+        # STEP 9: SUCCESSFUL COMPARISON
         # ------------------------------------------
 
         comparison_status = comparison_result.get(
@@ -716,26 +709,19 @@ def comparison_agent(state):
             "UNKNOWN"
         )
 
-        existing_findings = state.get(
-            "findings",
-            []
-        ) or []
+        existing_findings = state.get("findings") or []
 
-        all_findings = (
-            existing_findings + comparison_findings
-        )
-
-        # ------------------------------------------
-        # STEP 10: RETURN RESULTS
-        # ------------------------------------------
+        all_findings = existing_findings + comparison_findings
 
         return {
             "comparison_results": comparison_result,
+            "comparison_result": comparison_result,
             "comparison_status": comparison_status,
             "comparison_findings": comparison_findings,
             "findings": all_findings,
 
             "snapshot_status": "COMPARED",
+
             "approval_required": False,
             "approval_type": None,
             "approval_status": "NOT_REQUIRED",
@@ -749,8 +735,9 @@ def comparison_agent(state):
     except Exception as error:
 
         return {
-            "comparison_status": "FAILED",
             "comparison_results": {},
+            "comparison_result": {},
+            "comparison_status": "FAILED",
             "comparison_findings": [],
             "workflow_status": "FAILED",
             "current_agent": "COMPARISON_AGENT",

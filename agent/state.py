@@ -66,7 +66,7 @@ class ApprovalRequest(BaseModel):
 
     selected_option: Optional[Any] = None
 
-    # Additional information for business-key approval
+    # Business-key approval information
     candidate_columns: list[str] = Field(default_factory=list)
 
     recommended_key: list[str] = Field(default_factory=list)
@@ -112,7 +112,6 @@ class WorkflowState(TypedDict, total=False):
     source_name: str
     file_path: Optional[str]
 
-    # Dataset identification by schema similarity.
     assigned_dataset_id: Optional[str]
     schema_candidates: list[dict[str, Any]]
     candidate_search_error: Optional[str]
@@ -147,6 +146,19 @@ class WorkflowState(TypedDict, total=False):
 
     is_new_dataset: bool
     dataset_description: Optional[str]
+
+
+    # --------------------------------------------------------
+    # APPROVED BASELINE INFORMATION
+    # --------------------------------------------------------
+
+    has_approved_baseline: bool
+
+    baseline_snapshot: dict[str, Any]
+
+    baseline_schema: list[dict[str, Any]]
+
+    baseline_message: str
 
 
     # --------------------------------------------------------
@@ -193,6 +205,11 @@ class WorkflowState(TypedDict, total=False):
 
     snapshot_metadata: dict[str, Any]
 
+    # Physical Databricks snapshot table references
+    current_snapshot_table: Optional[str]
+
+    previous_snapshot_table: Optional[str]
+
 
     # --------------------------------------------------------
     # DATA QUALITY VALIDATION
@@ -206,20 +223,46 @@ class WorkflowState(TypedDict, total=False):
 
 
     # --------------------------------------------------------
-    # VERSION COMPARISON
+    # BUSINESS KEY DISCOVERY AND VALIDATION
     # --------------------------------------------------------
 
-    # Analyst-approved business key
+    # Final analyst-approved business key
     approved_business_key: list[str]
 
-    # Possible business-key columns identified by Python
-    business_key_candidates: list[str]
+    # Selected or validated business-key columns
+    business_key_columns: list[str]
 
-    # Future LLM recommendation
+    # Discovered candidate columns or candidate combinations
+    business_key_candidates: list[Any]
+
+    # Candidate combinations, including composite keys
+    business_key_candidate_combinations: list[dict[str, Any]]
+
+    # Results of validating discovered candidates
+    business_key_candidate_validation_results: list[dict[str, Any]]
+
+    # Candidates that passed validation
+    valid_business_key_candidates: list[dict[str, Any]]
+
+    # LLM or Python recommendation
     business_key_recommendation: dict[str, Any]
 
-    # Analyst's approval/rejection decision
+    # Analyst approval or rejection decision
     business_key_approval_decision: dict[str, Any]
+
+    # Overall Business Key Agent status
+    business_key_status: str
+
+    # Detailed validation results for the selected key
+    business_key_validation_results: dict[str, Any]
+
+    # Reason why a key was rejected or needs review
+    business_key_rejection_reason: Optional[str]
+
+
+    # --------------------------------------------------------
+    # VERSION COMPARISON
+    # --------------------------------------------------------
 
     comparison_results: dict[str, Any]
 
@@ -256,10 +299,8 @@ class WorkflowState(TypedDict, total=False):
 
     approval_message: str
 
-    # Current active approval request
     approval_request: dict[str, Any]
 
-    # Historical or multiple approval requests
     approval_requests: list[ApprovalRequest]
 
 
