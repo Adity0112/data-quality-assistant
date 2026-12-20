@@ -753,7 +753,7 @@ def stage_local_file(state):
         "source_name": table_name,
         "source_table": table_name,
         "table_name": table_name,
-        "full_table_name": f"{CATAL}.{SCHEMA}.{table_name}",
+        "full_table_name": f"{CATALOG}.{SCHEMA}.{table_name}",
         "file_path": None,
         "incoming_data": None,
         "standardized_data": None

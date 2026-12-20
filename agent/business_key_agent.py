@@ -31,6 +31,13 @@ from pipeline.business_key_validator import (
     validate_business_key_candidates,
 )
 
+from pipeline.business_key_registry import (
+    get_saved_business_key,
+    save_business_key,
+    mark_business_key_validated,
+    invalidate_business_key,
+)
+
 
 # ============================================================
 # 1. NORMALIZE BUSINESS KEY
@@ -232,8 +239,9 @@ def business_key_agent(state: dict) -> dict:
 
         dataset_id = state.get("dataset_id")
 
-        previous_snapshot_id = state.get(
-            "previous_snapshot_id"
+        previous_snapshot_id = (
+            state.get("previous_approved_snapshot_id")
+            or state.get("previous_snapshot_id")
         )
 
         current_snapshot_id = state.get(
@@ -298,23 +306,42 @@ def business_key_agent(state: dict) -> dict:
         print("Current physical table:", current_table)
 
         # ----------------------------------------------------
-        # STEP 3: CHECK EXISTING APPROVED BUSINESS KEY
+        # STEP 3: REUSE AN APPROVED OR SAVED BUSINESS KEY
         # ----------------------------------------------------
+        #
+        # Order of preference:
+        #   1. Key approved by the analyst in this run.
+        #   2. Key saved earlier for this dataset (registry).
+        #
+        # A key is never trusted blindly: it is always revalidated
+        # (NULLs + uniqueness) on BOTH snapshots before it is used.
 
         approved_key = normalize_key_columns(
             state.get("approved_business_key")
             or state.get("business_key_columns")
         )
 
-        approval_status = state.get(
-            "business_key_approved",
-            False
+        approved_this_run = (
+            bool(approved_key)
+            and state.get("business_key_approved") is True
         )
 
-        # Only reuse an explicitly approved key.
-        if approved_key and approval_status is True:
+        key_source = "ANALYST_APPROVAL" if approved_this_run else None
 
-            print("\nRevalidating analyst-approved business key:")
+        if not approved_this_run:
+
+            saved_key = get_saved_business_key(dataset_id)
+
+            if saved_key:
+                approved_key = saved_key
+                key_source = "SAVED_REGISTRY"
+
+                print("\nFound saved business key for this dataset:")
+                print(saved_key)
+
+        if approved_key and key_source:
+
+            print("\nRevalidating business key:")
             print(approved_key)
 
             existing_validation = (
@@ -327,36 +354,65 @@ def business_key_agent(state: dict) -> dict:
 
             if existing_validation["is_valid"]:
 
-                print(
-                    "\nApproved business key passed validation."
-                )
+                print("\nBusiness key passed validation.")
+
+                if key_source == "ANALYST_APPROVAL":
+                    # Remember the key for future runs.
+                    saved = save_business_key(
+                        dataset_id=dataset_id,
+                        key_columns=approved_key,
+                        approved_by=state.get("approved_by"),
+                        snapshot_id=current_snapshot_id,
+                        note="Approved by analyst",
+                    )
+
+                    if saved:
+                        print("Business key saved for future runs.")
+
+                else:
+                    mark_business_key_validated(dataset_id)
+                    print(
+                        "Reusing saved business key "
+                        "(no analyst approval needed)."
+                    )
 
                 return {
                     "approved_business_key": approved_key,
                     "business_key_columns": approved_key,
                     "business_key_approved": True,
+                    "business_key_source": key_source,
 
                     "business_key_validation_results": {
                         **existing_validation,
                         "validated_key": approved_key,
+                        "key_source": key_source,
                     },
 
                     "business_key_status": "VALIDATED",
 
                     "workflow_status": "IN_PROGRESS",
+                    "approval_required": False,
+                    "approval_status": "NOT_REQUIRED",
 
                     "current_agent": "BUSINESS_KEY_AGENT",
 
                     "next_agent": "COMPARISON_AGENT",
                 }
 
-            print(
-                "\nPreviously approved key failed validation."
-            )
-
+            print("\nBusiness key failed validation.")
             print(existing_validation["message"])
 
-            # Do not reuse a failed approval.
+            if key_source == "SAVED_REGISTRY":
+                invalidate_business_key(
+                    dataset_id,
+                    reason=existing_validation["message"],
+                )
+                print(
+                    "Saved key marked INVALIDATED. "
+                    "Discovering a new key..."
+                )
+
+            # Do not reuse a failed key.
             state = dict(state)
 
             state.pop("approved_business_key", None)
@@ -512,6 +568,7 @@ def business_key_agent(state: dict) -> dict:
             "business_key_status": "ERROR",
 
             "error": str(error),
+            "errors": [f"Business Key Agent Error: {error}"],
 
             "current_agent": "BUSINESS_KEY_AGENT",
 

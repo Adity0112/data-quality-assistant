@@ -1,4 +1,3 @@
-
 from pipeline.version_comparator import compare_snapshot_versions
 
 from pipeline.snapshot_manager import (
@@ -8,6 +7,8 @@ from pipeline.snapshot_manager import (
 )
 
 from pipeline.ingestion import get_full_table_name
+
+from pipeline.business_key_registry import invalidate_business_key
 
 
 # ==================================================
@@ -104,18 +105,6 @@ def validate_snapshot_dataset(
             "Current snapshot does not belong to the expected dataset."
         )
 
-    if (
-        expected_source_table
-        and not source_tables_match(
-            current_info["source_table"],
-            expected_source_table
-        )
-    ):
-        raise ValueError(
-            "Current snapshot source table does not match "
-            "the expected source table."
-        )
-
     current_status = str(
         current_info.get("approval_status", "")
     ).strip().upper()
@@ -149,25 +138,32 @@ def validate_snapshot_dataset(
             "Snapshot dataset ID does not match the registered dataset."
         )
 
-    if (
-        expected_source_table
-        and not source_tables_match(
-            previous_info["source_table"],
-            expected_source_table
-        )
+    # Dataset identity is enforced by dataset_id above. The staging
+    # table name can legitimately differ between runs (for example,
+    # when a file is loaded into a new staging table), so a different
+    # source table name is reported but does not block comparison.
+    for label, info in (
+        ("Previous", previous_info),
+        ("Current", current_info)
     ):
-        raise ValueError(
-            "Previous snapshot source table does not match "
-            "the expected source table."
-        )
+        try:
+            names_match = (
+                not expected_source_table
+                or source_tables_match(
+                    info["source_table"],
+                    expected_source_table
+                )
+            )
+        except ValueError:
+            names_match = False
 
-    if not source_tables_match(
-        previous_info["source_table"],
-        current_info["source_table"]
-    ):
-        raise ValueError(
-            "Previous and current snapshots belong to different tables."
-        )
+        if not names_match:
+            print(
+                f"NOTE: {label} snapshot source table "
+                f"'{info['source_table']}' differs from "
+                f"'{expected_source_table}'. Same dataset ID, "
+                "so comparison continues."
+            )
 
     previous_status = str(
         previous_info.get("approval_status", "")
@@ -489,6 +485,48 @@ def build_business_key_approval_request(
     }
 
 
+
+# ==================================================
+# 7B. VALID CANDIDATES FOR HUMAN REVIEW
+# ==================================================
+
+def get_alternative_valid_candidates(state, failed_key):
+    """
+    Candidates already validated by the Business Key Agent,
+    excluding the key that just failed during comparison.
+
+    The Human Review Agent can only offer candidates found in
+    approval_request["valid_candidates"]. Without them it reports
+    "No candidate passed validation" and stops the workflow.
+    """
+
+    failed = tuple(
+        column.lower()
+        for column in normalize_business_key(failed_key)
+    )
+
+    alternatives = []
+
+    for candidate in state.get("valid_business_key_candidates") or []:
+
+        if isinstance(candidate, dict):
+            columns = normalize_business_key(
+                candidate.get("key_columns")
+                or candidate.get("columns")
+            )
+        else:
+            columns = normalize_business_key(candidate)
+
+        if not columns:
+            continue
+
+        if tuple(column.lower() for column in columns) == failed:
+            continue
+
+        alternatives.append(candidate)
+
+    return alternatives
+
 # ==================================================
 # 8. MAIN COMPARISON AGENT
 # ==================================================
@@ -641,6 +679,33 @@ def comparison_agent(state):
                 state
             )
 
+            # The key used for this comparison failed validation.
+            failed_key = (
+                value_comparison.get("key_columns") or key_columns
+            )
+
+            alternatives = get_alternative_valid_candidates(
+                state,
+                failed_key
+            )
+
+            approval_request["valid_candidates"] = alternatives
+
+            approval_request["recommended_business_key"] = (
+                normalize_business_key(
+                    alternatives[0].get("key_columns")
+                    if alternatives and isinstance(alternatives[0], dict)
+                    else None
+                )
+            )
+
+            # Stop reusing a saved key that does not work.
+            if value_comparison.get("reason_code") == "BUSINESS_KEY_INVALID":
+                invalidate_business_key(
+                    dataset_id,
+                    reason=value_comparison.get("message")
+                )
+
             review_finding = create_comparison_finding(
                 "BUSINESS_KEY_REVIEW",
                 "REVIEW_REQUIRED",
@@ -663,6 +728,13 @@ def comparison_agent(state):
                 "findings": existing_findings + comparison_findings,
 
                 "business_key_candidates": candidate_columns,
+                "valid_business_key_candidates": alternatives,
+
+                # Do not reuse the key that just failed.
+                "approved_business_key": [],
+                "business_key_columns": [],
+                "business_key_approved": False,
+                "business_key_status": "PENDING_REVALIDATION",
 
                 "approval_required": True,
                 "approval_type": "BUSINESS_KEY",

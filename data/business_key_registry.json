@@ -1,0 +1,36 @@
+{
+  "50422ac0-72ab-4588-8fab-46b3956f91b9": {
+    "key_columns": [
+      "vehicle_id"
+    ],
+    "status": "ACTIVE",
+    "approved_by": "aditya",
+    "approved_at": "2026-12-20T11:52:50.261548+00:00",
+    "last_validated_at": "2026-12-20T11:59:19.111128+00:00",
+    "source_snapshot_id": "6feb2cb6-ac49-4d0b-8174-ab2226564e98",
+    "note": "Approved by analyst"
+  },
+  "83de5a1a-a7d7-4971-a0f3-4b98a47760fd": {
+    "key_columns": [
+      "Order_ID",
+      "Customer_ID"
+    ],
+    "status": "ACTIVE",
+    "approved_by": "aditya",
+    "approved_at": "2026-12-20T12:13:43.334560+00:00",
+    "last_validated_at": "2026-12-20T12:13:43.334560+00:00",
+    "source_snapshot_id": "8e956f42-e02e-491d-9987-e6230967fbfa",
+    "note": "Approved by analyst"
+  },
+  "a8c9f095-0073-41ce-92ff-6e83c003b4b2": {
+    "key_columns": [
+      "record_id"
+    ],
+    "status": "ACTIVE",
+    "approved_by": "aditya",
+    "approved_at": "2026-12-20T12:26:45.590022+00:00",
+    "last_validated_at": "2026-12-20T12:32:22.086739+00:00",
+    "source_snapshot_id": "6f6b03ab-3b4c-4d4b-a66e-aa2df9eb3a89",
+    "note": "Approved by analyst"
+  }
+}

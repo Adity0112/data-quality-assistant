@@ -77,6 +77,11 @@ dataset_sources_table = os.getenv(
     "dataset_sources"
 )
 
+business_key_registry_table = os.getenv(
+    "BUSINESS_KEY_REGISTRY_TABLE",
+    "business_key_registry"
+)
+
 
 # ============================================================
 # 5B. DATASET IDENTIFICATION AND LOCAL MEMORY LIMITS
