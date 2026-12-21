@@ -9,3 +9,5 @@ databricks-langchain
 pyarrow
 openpyxl
 lxml
+streamlit
+plotly

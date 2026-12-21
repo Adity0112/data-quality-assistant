@@ -417,12 +417,20 @@ def ingestion_agent(state: WorkflowState) -> dict:
         }
 
         # ----------------------------------------------------
-        # PASS DATASET ID ONLY WHEN IT EXISTS
+        # IMPORTANT FIX:
+        # ALWAYS OVERWRITE DATASET ID
         # ----------------------------------------------------
 
-        if result.get("dataset_id"):
+        # If the source is registered, preserve its existing ID.
+        # If the source is not registered, explicitly clear the
+        # previous dataset ID from the workflow state.
 
-            state_update["dataset_id"] = result["dataset_id"]
+        state_update["dataset_id"] = result.get("dataset_id")
+
+        print(
+            "[INGESTION] Dataset ID written to workflow state: "
+            f"{state_update['dataset_id']}"
+        )
 
         return state_update
 
@@ -431,12 +439,13 @@ def ingestion_agent(state: WorkflowState) -> dict:
         errors = list(state.get("errors", []))
 
         errors.append(
-            f"Ingestion Agent Error: {str(error)}"
+            f"Ingestion Agent Error: "
+            f"{type(error).__name__}: {str(error)}"
         )
 
-        print(
-            f"\n[INGESTION ERROR] {str(error)}"
-        )
+        print("\n[INGESTION ERROR]")
+        print(f"Error type: {type(error).__name__}")
+        print(f"Error message: {str(error)}")
 
         return {
 
@@ -444,7 +453,7 @@ def ingestion_agent(state: WorkflowState) -> dict:
 
             "current_agent": "INGESTION_AGENT",
 
-            "next_agent": None,
+            "next_agent": "",
 
             "workflow_status": "FAILED",
 

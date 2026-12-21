@@ -183,7 +183,6 @@ def run_datatype_comparison(
 
 # ============================================================
 # 6. PANDAS VALUE VALIDATION
-# Only for uploaded files.
 # ============================================================
 
 def run_file_value_validation(
@@ -227,7 +226,6 @@ def run_file_value_validation(
 
 # ============================================================
 # 7. DATABRICKS SQL VALUE VALIDATION
-# Full-table validation executes inside Databricks.
 # ============================================================
 
 def run_databricks_value_validation(
@@ -277,25 +275,55 @@ def run_databricks_value_validation(
 
 
 # ============================================================
-# 8. MAIN QUALITY AGENT
+# 8. HELPERS: DATA SOURCE DETECTION
+# ============================================================
+
+def is_dataframe_dataset(state):
+
+    return (
+        isinstance(state.get("incoming_data"), pd.DataFrame)
+        or isinstance(state.get("standardized_data"), pd.DataFrame)
+    )
+
+
+def is_databricks_dataset(state):
+
+    source_type = str(
+        state.get("source_type") or ""
+    ).upper()
+
+    data_ref = (
+        state.get("data_ref")
+        or state.get("full_table_name")
+        or state.get("current_snapshot_table")
+    )
+
+    return (
+        source_type in {"DATABRICKS", "DATABRICKS_TABLE"}
+        or bool(data_ref)
+    )
+
+
+# ============================================================
+# 9. MAIN QUALITY AGENT
 # ============================================================
 
 def quality_agent(state: WorkflowState) -> dict:
     """
-    Quality Agent:
-
-    1. Null validation.
-    2. Duplicate validation.
-    3. Schema comparison.
-    4. Datatype comparison.
-    5. Value validation.
-
-    Databricks:
-        Full-table validation runs inside Databricks SQL.
-        Python receives aggregate results and limited samples.
+    Quality Agent.
 
     File uploads:
-        Pandas validation runs locally.
+        Perform local Pandas value validation.
+
+    Databricks:
+        Perform snapshot-based SQL validation when snapshot IDs
+        are available. Do not load the complete Databricks table
+        into Pandas.
+
+    Routing:
+        Explicitly route to BUSINESS_KEY_AGENT after quality
+        validation so the supervisor cannot repeatedly execute
+        this node using stale next_agent state.
     """
 
     print("\n" + "=" * 60)
@@ -305,19 +333,18 @@ def quality_agent(state: WorkflowState) -> dict:
     findings = []
 
     # --------------------------------------------------------
-    # 1. GET SNAPSHOT INFORMATION
+    # 1. SNAPSHOT INFORMATION
     # --------------------------------------------------------
 
-    current_snapshot_id = state.get("current_snapshot_id")
-    previous_snapshot_id = state.get("previous_snapshot_id")
+    current_snapshot_id = (
+        state.get("current_snapshot_id")
+        or state.get("snapshot_id")
+    )
 
-    if not current_snapshot_id:
-        current_snapshot_id = state.get("snapshot_id")
-
-    if not previous_snapshot_id:
-        previous_snapshot_id = state.get(
-            "previous_approved_snapshot_id"
-        )
+    previous_snapshot_id = (
+        state.get("previous_snapshot_id")
+        or state.get("previous_approved_snapshot_id")
+    )
 
     # --------------------------------------------------------
     # 2. CHECK PENDING APPROVAL
@@ -326,32 +353,52 @@ def quality_agent(state: WorkflowState) -> dict:
     approval_status = state.get("approval_status")
 
     if approval_status == "PENDING":
+
         print("Approval is pending. Quality checks skipped.")
 
         return {
             "quality_findings": [],
             "quality_status": "PENDING_APPROVAL",
+            "quality_results": {
+                "status": "PENDING_APPROVAL",
+                "findings": [],
+            },
+            "findings": [],
+            "current_agent": "QUALITY_AGENT",
+            "next_agent": "",
+            "workflow_status": "WAITING_FOR_APPROVAL",
         }
 
     # --------------------------------------------------------
     # 3. IDENTIFY DATA SOURCE
     # --------------------------------------------------------
 
+    is_dataframe = is_dataframe_dataset(state)
+    is_databricks = is_databricks_dataset(state)
+
     incoming_data = state.get("incoming_data")
     standardized_data = state.get("standardized_data")
 
-    is_dataframe = (
-        isinstance(incoming_data, pd.DataFrame)
-        or isinstance(standardized_data, pd.DataFrame)
+    mapping_result = state.get("mapping_result") or {}
+
+    approved_schema = (
+        state.get("previous_approved_schema")
+        or state.get("baseline_schema")
+        or []
     )
 
-    is_databricks_dataset = (
-        not is_dataframe
-        and bool(current_snapshot_id)
-    )
+    print("\n[QUALITY DEBUG]")
+    print("Source type:", state.get("source_type"))
+    print("Dataset ID:", state.get("dataset_id"))
+    print("Data reference:", state.get("data_ref"))
+    print("Current snapshot ID:", current_snapshot_id)
+    print("Previous snapshot ID:", previous_snapshot_id)
+    print("DataFrame available:", is_dataframe)
+    print("Databricks dataset:", is_databricks)
+    print("Mapping available:", bool(mapping_result))
 
     # --------------------------------------------------------
-    # 4. NULL VALIDATION
+    # 4. NULL AND DUPLICATE VALIDATION
     # --------------------------------------------------------
 
     if current_snapshot_id:
@@ -372,12 +419,6 @@ def quality_agent(state: WorkflowState) -> dict:
                 )
             )
 
-    # --------------------------------------------------------
-    # 5. DUPLICATE VALIDATION
-    # --------------------------------------------------------
-
-    if current_snapshot_id:
-
         print("\nRunning duplicate validation...")
 
         try:
@@ -394,8 +435,39 @@ def quality_agent(state: WorkflowState) -> dict:
                 )
             )
 
+    elif is_databricks:
+
+        findings.append(
+            create_finding(
+                "SNAPSHOT_CHECKS",
+                "WARNING",
+                (
+                    "Null and duplicate checks were skipped because "
+                    "a current snapshot ID is not available yet."
+                ),
+                details={
+                    "dataset_id": state.get("dataset_id"),
+                    "data_ref": state.get("data_ref"),
+                },
+            )
+        )
+
+    elif not is_dataframe:
+
+        findings.append(
+            create_finding(
+                "SNAPSHOT_CHECKS",
+                "WARNING",
+                (
+                    "Null and duplicate checks were skipped because "
+                    "neither a snapshot ID nor a supported dataset "
+                    "reference is available."
+                ),
+            )
+        )
+
     # --------------------------------------------------------
-    # 6. SCHEMA AND DATATYPE COMPARISON
+    # 5. SCHEMA AND DATATYPE COMPARISON
     # --------------------------------------------------------
 
     if previous_snapshot_id and current_snapshot_id:
@@ -439,11 +511,8 @@ def quality_agent(state: WorkflowState) -> dict:
             )
 
     # --------------------------------------------------------
-    # 7. VALUE VALIDATION
+    # 6. VALUE VALIDATION
     # --------------------------------------------------------
-
-    mapping_result = state.get("mapping_result") or {}
-    approved_schema = state.get("previous_approved_schema") or {}
 
     if is_dataframe:
 
@@ -476,22 +545,27 @@ def quality_agent(state: WorkflowState) -> dict:
                 )
 
         else:
+
             findings.append(
                 create_finding(
                     "VALUE_VALIDATION",
                     "REVIEW_REQUIRED",
                     (
                         "Value validation skipped because an approved "
-                        "schema or column mapping is unavailable."
+                        "schema or confirmed column mapping is unavailable."
                     ),
                 )
             )
 
-    elif is_databricks_dataset:
+    elif is_databricks:
 
         print("\nRunning Databricks SQL value validation...")
 
-        if previous_snapshot_id and mapping_result:
+        if (
+            previous_snapshot_id
+            and current_snapshot_id
+            and mapping_result
+        ):
 
             try:
                 findings.append(
@@ -512,29 +586,40 @@ def quality_agent(state: WorkflowState) -> dict:
                 )
 
         else:
+
             findings.append(
                 create_finding(
                     "VALUE_VALIDATION",
-                    "REVIEW_REQUIRED",
+                    "WARNING",
                     (
-                        "Value validation skipped because the previous "
-                        "approved snapshot or confirmed column mapping "
-                        "is unavailable."
+                        "Databricks value validation was skipped because "
+                        "the required current snapshot, previous approved "
+                        "snapshot, or confirmed mapping is unavailable."
                     ),
+                    details={
+                        "current_snapshot_id": current_snapshot_id,
+                        "previous_snapshot_id": previous_snapshot_id,
+                        "mapping_available": bool(mapping_result),
+                        "data_ref": state.get("data_ref"),
+                    },
                 )
             )
 
     else:
+
         findings.append(
             create_finding(
                 "VALUE_VALIDATION",
                 "WARNING",
-                "No supported dataset or snapshot was found.",
+                (
+                    "No supported DataFrame or Databricks dataset "
+                    "reference was found."
+                ),
             )
         )
 
     # --------------------------------------------------------
-    # 8. CALCULATE OVERALL STATUS
+    # 7. CALCULATE OVERALL STATUS
     # --------------------------------------------------------
 
     statuses = [
@@ -561,7 +646,7 @@ def quality_agent(state: WorkflowState) -> dict:
         overall_status = "NOT_VALIDATED"
 
     # --------------------------------------------------------
-    # 9. PRINT RESULTS
+    # 8. PRINT RESULTS
     # --------------------------------------------------------
 
     print("\n" + "=" * 60)
@@ -578,10 +663,39 @@ def quality_agent(state: WorkflowState) -> dict:
     print("=" * 60)
 
     # --------------------------------------------------------
-    # 10. RETURN STATE UPDATE
+    # 9. EXPLICIT WORKFLOW ROUTING
+    # --------------------------------------------------------
+
+    # Quality findings, including warnings and validation failures,
+    # are passed to downstream agents for business-key discovery
+    # and final reporting. A failed data-quality check does not
+    # itself mean that the entire workflow execution has crashed.
+
+    next_agent = "BUSINESS_KEY_AGENT"
+    workflow_status = "IN_PROGRESS"
+
+    # --------------------------------------------------------
+    # 10. RETURN COMPLETE STATE UPDATE
     # --------------------------------------------------------
 
     return {
         "quality_findings": findings,
         "quality_status": overall_status,
+
+        # Keep the findings available to downstream agents.
+        "findings": findings,
+
+        "quality_results": {
+            "status": overall_status,
+            "findings": [
+                finding.model_dump()
+                for finding in findings
+            ],
+        },
+
+        # Explicit routing prevents stale state from routing
+        # repeatedly back to QUALITY_AGENT.
+        "current_agent": "QUALITY_AGENT",
+        "next_agent": next_agent,
+        "workflow_status": workflow_status,
     }

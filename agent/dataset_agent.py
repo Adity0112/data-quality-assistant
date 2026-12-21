@@ -1,5 +1,6 @@
 
 import pandas as pd
+import traceback
 
 from pipeline.dataset_registry import (
     register_dataset,
@@ -32,11 +33,6 @@ from agent.state import (
 # ============================================================
 
 def prepare_file_dataset_information(df, source_name):
-    """
-    Standardize and profile a locally uploaded file.
-
-    Only FILE_UPLOAD data is processed using Pandas.
-    """
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError(
@@ -60,7 +56,6 @@ def prepare_file_dataset_information(df, source_name):
         file_name=source_name
     )
 
-    # Build incoming schema for dataset matching.
     incoming_schema = [
         {
             "column_name": str(column),
@@ -72,41 +67,141 @@ def prepare_file_dataset_information(df, source_name):
     return {
         "data": standardized_df,
         "schema": incoming_schema,
+        "data_ref": None,
         "normalization_result": standardization_result["metadata"],
         "profile_result": profile_result
     }
 
 
 # ============================================================
-# 2. PREPARE DATABRICKS DATASET INFORMATION
+# 2. RESOLVE DATABRICKS TABLE REFERENCE
+# ============================================================
+
+def resolve_databricks_data_ref(state):
+
+    profile_result = state.get("profile_result") or {}
+
+    data_ref = (
+        state.get("data_ref")
+        or profile_result.get("table_name")
+        or profile_result.get("full_table_name")
+        or state.get("full_table_name")
+    )
+
+    catalog = state.get("catalog")
+    schema_name = state.get("schema_name")
+
+    table_name = (
+        state.get("table_name")
+        or state.get("source_name")
+    )
+
+    if (
+        not data_ref
+        and catalog
+        and schema_name
+        and table_name
+    ):
+
+        data_ref = (
+            f"`{catalog}`."
+            f"`{schema_name}`."
+            f"`{table_name}`"
+        )
+
+    if not data_ref and table_name:
+        data_ref = table_name
+
+    return data_ref
+
+
+# ============================================================
+# 3. PREPARE DATABRICKS DATASET INFORMATION
 # ============================================================
 
 def prepare_databricks_dataset_information(state):
-    """
-    Prepare Databricks dataset information using metadata.
 
-    The complete table is never downloaded into Pandas.
-    """
+    print("[DATASET] Resolving Databricks table reference...")
 
-    data_ref = state.get("data_ref")
-
-    incoming_schema = state.get("incoming_schema", [])
-
-    profile_result = state.get("profile_result", {})
+    profile_result = state.get("profile_result") or {}
 
     total_rows = state.get("total_rows", 0)
-
     total_columns = state.get("total_columns", 0)
 
-    if not data_ref:
-        raise ValueError(
-            "Databricks data reference is missing."
-        )
+    data_ref = resolve_databricks_data_ref(state)
+
+    incoming_schema = (
+        state.get("incoming_schema")
+        or profile_result.get("columns")
+        or []
+    )
 
     if not incoming_schema:
         raise ValueError(
-            "Databricks table schema is missing."
+            "Databricks table schema is missing. "
+            "Check the Ingestion Agent output."
         )
+
+    if isinstance(incoming_schema, dict):
+
+        normalized_schema = []
+
+        for column_name, column_info in incoming_schema.items():
+
+            if isinstance(column_info, dict):
+
+                item = dict(column_info)
+                item.setdefault("column_name", column_name)
+                normalized_schema.append(item)
+
+            else:
+
+                normalized_schema.append({
+                    "column_name": str(column_name),
+                    "data_type": str(column_info)
+                })
+
+        incoming_schema = normalized_schema
+
+    elif isinstance(incoming_schema, list):
+
+        normalized_schema = []
+
+        for column in incoming_schema:
+
+            if isinstance(column, dict):
+                normalized_schema.append(dict(column))
+
+            elif isinstance(column, str):
+                normalized_schema.append({
+                    "column_name": column,
+                    "data_type": "unknown"
+                })
+
+        incoming_schema = normalized_schema
+
+    else:
+
+        raise ValueError(
+            "Unsupported Databricks schema format."
+        )
+
+    if not data_ref:
+        raise ValueError(
+            "Could not resolve Databricks table reference. "
+            "Expected data_ref, full_table_name, or "
+            "catalog/schema/table_name in workflow state."
+        )
+
+    print(
+        "[DATASET] Resolved Databricks reference:",
+        data_ref
+    )
+
+    print(
+        "[DATASET] Databricks schema columns:",
+        len(incoming_schema)
+    )
 
     normalization_result = {
         "status": "DEFERRED_TO_SQL",
@@ -119,8 +214,10 @@ def prepare_databricks_dataset_information(state):
     }
 
     if not profile_result:
+
         profile_result = {
             "table_name": data_ref,
+            "full_table_name": data_ref,
             "total_rows": total_rows,
             "total_columns": total_columns,
             "columns": incoming_schema,
@@ -129,24 +226,30 @@ def prepare_databricks_dataset_information(state):
             )
         }
 
+    else:
+
+        profile_result = dict(profile_result)
+
+        profile_result.setdefault("table_name", data_ref)
+        profile_result.setdefault("full_table_name", data_ref)
+        profile_result.setdefault("total_rows", total_rows)
+        profile_result.setdefault("total_columns", total_columns)
+        profile_result.setdefault("columns", incoming_schema)
+
     return {
         "data": None,
         "schema": incoming_schema,
+        "data_ref": data_ref,
         "normalization_result": normalization_result,
         "profile_result": profile_result
     }
 
 
 # ============================================================
-# 3. ENRICH SCHEMA WITH SAMPLE VALUES
+# 4. ENRICH SCHEMA WITH SAMPLE VALUES
 # ============================================================
 
 def enrich_schema_with_samples(schema, preview_records):
-    """
-    Attach sample values to incoming schema columns.
-
-    Used to improve possible renamed-column detection.
-    """
 
     if not schema:
         return []
@@ -162,12 +265,7 @@ def enrich_schema_with_samples(schema, preview_records):
             if isinstance(column_info, dict):
 
                 metadata = dict(column_info)
-
-                metadata.setdefault(
-                    "column_name",
-                    column_name
-                )
-
+                metadata.setdefault("column_name", column_name)
                 schema_columns.append(metadata)
 
             else:
@@ -214,8 +312,7 @@ def enrich_schema_with_samples(schema, preview_records):
                 continue
 
             samples = samples_by_column.setdefault(
-                column_name,
-                []
+                column_name, []
             )
 
             if len(samples) < 10:
@@ -241,10 +338,8 @@ def enrich_schema_with_samples(schema, preview_records):
         )
 
         if not existing_samples:
-
             existing_samples = samples_by_column.get(
-                column_name,
-                []
+                column_name, []
             )
 
         column["sample_values"] = list(
@@ -257,7 +352,7 @@ def enrich_schema_with_samples(schema, preview_records):
 
 
 # ============================================================
-# 4. GET REGISTERED DATASET CANDIDATES
+# 5. GET REGISTERED DATASET CANDIDATES
 # ============================================================
 
 def get_dataset_candidates():
@@ -286,16 +381,13 @@ def get_dataset_candidates():
 
 
 # ============================================================
-# 5. GET SCORED DATASET CANDIDATES
+# 6. GET SCORED DATASET CANDIDATES
 # ============================================================
 
 def get_scored_dataset_candidates(
     incoming_schema,
     preview_records=None
 ):
-    """
-    Compare incoming schema with registered dataset schemas.
-    """
 
     enriched_schema = enrich_schema_with_samples(
         schema=incoming_schema,
@@ -312,8 +404,7 @@ def get_scored_dataset_candidates(
     for match in matches:
 
         possible_renames = match.get(
-            "possible_renames",
-            []
+            "possible_renames", []
         )
 
         rename_count = (
@@ -364,10 +455,15 @@ def get_scored_dataset_candidates(
 
 
 # ============================================================
-# 6. IDENTIFY DATASET USING EXACT SOURCE
+# 7. IDENTIFY DATASET USING EXACT SOURCE
 # ============================================================
 
 def identify_dataset_by_source(source_type, source_name):
+
+    print(
+        f"[DATASET] Looking up source: "
+        f"{source_type} / {source_name}"
+    )
 
     dataset = get_dataset_by_source(
         source_type=source_type,
@@ -376,11 +472,20 @@ def identify_dataset_by_source(source_type, source_name):
 
     if dataset:
 
+        print(
+            "[DATASET] Exact source registration found: "
+            f"{dataset.get('dataset_id')}"
+        )
+
         return {
             "status": "IDENTIFIED",
             "dataset": dataset,
             "reason": "Registered source match."
         }
+
+    print(
+        "[DATASET] No exact source registration found."
+    )
 
     return {
         "status": "NOT_FOUND",
@@ -390,7 +495,7 @@ def identify_dataset_by_source(source_type, source_name):
 
 
 # ============================================================
-# 7. IDENTIFY DATASET USING ANALYST SELECTION
+# 8. IDENTIFY DATASET USING ANALYST SELECTION
 # ============================================================
 
 def identify_dataset_by_selection(dataset_id):
@@ -402,14 +507,15 @@ def identify_dataset_by_selection(dataset_id):
 
     if dataset is None:
         raise ValueError(
-            f"Selected dataset ID does not exist: {dataset_id}"
+            f"Selected dataset ID does not exist in registry: "
+            f"{dataset_id}"
         )
 
     return dataset
 
 
 # ============================================================
-# 8. REGISTER NEW DATASET AFTER APPROVAL
+# 9. REGISTER NEW DATASET AFTER APPROVAL
 # ============================================================
 
 def register_new_dataset_after_approval(
@@ -455,7 +561,7 @@ def register_new_dataset_after_approval(
 
 
 # ============================================================
-# 9. REQUEST ANALYST CONFIRMATION
+# 10. REQUEST ANALYST CONFIRMATION
 # ============================================================
 
 def request_dataset_confirmation(
@@ -494,31 +600,23 @@ def request_dataset_confirmation(
     )
 
     return {
-
+        "dataset_id": None,
+        "dataset_name": None,
         "dataset_identification_status": "REVIEW_REQUIRED",
-
         "dataset_candidates": candidates,
-
         "approval_required": True,
-
         "approval_type": "DATASET_IDENTIFICATION",
-
         "approval_status": "PENDING",
-
         "approval_message": approval_request.message,
-
         "approval_requests": [approval_request],
-
         "current_agent": "DATASET_AGENT",
-
         "next_agent": "",
-
         "workflow_status": "WAITING_FOR_APPROVAL"
     }
 
 
 # ============================================================
-# 10. PREPARE INCOMING DATASET
+# 11. PREPARE INCOMING DATASET
 # ============================================================
 
 def prepare_incoming_dataset(state):
@@ -540,11 +638,9 @@ def prepare_incoming_dataset(state):
             source_name=state.get("source_name")
         )
 
-    elif source_type == "DATABRICKS_TABLE":
+    if source_type == "DATABRICKS_TABLE":
 
-        return prepare_databricks_dataset_information(
-            state
-        )
+        return prepare_databricks_dataset_information(state)
 
     raise ValueError(
         f"Unsupported source type: {source_type}"
@@ -552,21 +648,12 @@ def prepare_incoming_dataset(state):
 
 
 # ============================================================
-# 11. FIND LATEST APPROVED BASELINE
+# 12. FIND LATEST APPROVED BASELINE
 # ============================================================
 
 def get_dataset_approved_baseline(dataset):
-    """
-    Find the latest APPROVED snapshot for the logical dataset.
-
-    IMPORTANT:
-        Baseline selection uses dataset_id.
-        It does not depend on the incoming filename.
-        Pending and rejected snapshots are never used.
-    """
 
     dataset_id = dataset["dataset_id"]
-
     source_type = dataset.get("source_type")
 
     if source_type != "DATABRICKS_TABLE":
@@ -585,21 +672,15 @@ def get_dataset_approved_baseline(dataset):
         f"[DATASET] Searching approved baseline for {dataset_id}"
     )
 
-    # Search by logical dataset ID.
-    # snapshot_manager must support dataset_id without source_table.
     history_result = get_latest_snapshots(
         dataset_id=dataset_id
     )
 
-    baseline = history_result.get(
-        "baseline_snapshot"
-    )
+    baseline = history_result.get("baseline_snapshot")
 
     if baseline is None:
 
-        print(
-            "[DATASET] No approved baseline found."
-        )
+        print("[DATASET] No approved baseline found.")
 
         return {
             "has_approved_baseline": False,
@@ -611,15 +692,15 @@ def get_dataset_approved_baseline(dataset):
             )
         }
 
-    # Verify that the selected snapshot belongs to this dataset.
     if baseline.get("dataset_id") != dataset_id:
-
         raise ValueError(
             "BASELINE IDENTITY MISMATCH: "
             "The selected snapshot belongs to another dataset."
         )
 
-    if str(baseline.get("approval_status", "")).upper() != "APPROVED":
+    if str(
+        baseline.get("approval_status", "")
+    ).upper() != "APPROVED":
 
         raise ValueError(
             "Invalid baseline: selected snapshot is not APPROVED."
@@ -630,7 +711,6 @@ def get_dataset_approved_baseline(dataset):
         f"{baseline['snapshot_id']}"
     )
 
-    # Retrieve the schema of this exact approved snapshot.
     baseline_schema = get_snapshot_schema(
         snapshot_id=baseline["snapshot_id"],
         dataset_id=dataset_id
@@ -657,7 +737,7 @@ def get_dataset_approved_baseline(dataset):
 
 
 # ============================================================
-# 12. BUILD SUCCESSFUL IDENTIFICATION RESPONSE
+# 13. BUILD SUCCESSFUL IDENTIFICATION RESPONSE
 # ============================================================
 
 def build_identification_response(
@@ -666,73 +746,75 @@ def build_identification_response(
     state,
     is_new_dataset=False
 ):
-    """
-    Build the successful identification response.
 
-    Also retrieves the latest approved baseline and schema.
-    """
+    if not dataset:
+        raise ValueError(
+            "Cannot build identification response without a dataset."
+        )
+
+    if not dataset.get("dataset_id"):
+        raise ValueError(
+            "Identified dataset does not contain a dataset ID."
+        )
+
+    if not dataset.get("dataset_name"):
+        raise ValueError(
+            "Identified dataset does not contain a dataset name."
+        )
 
     source_type = state.get("source_type")
 
-    is_databricks = (
-        source_type == "DATABRICKS_TABLE"
-    )
+    is_databricks = source_type == "DATABRICKS_TABLE"
 
-    # --------------------------------------------------------
-    # FIND THE APPROVED BASELINE
-    # --------------------------------------------------------
+    baseline_result = get_dataset_approved_baseline(dataset)
 
-    baseline_result = get_dataset_approved_baseline(
-        dataset=dataset
-    )
-
-    print(
-        "[DATASET] Baseline lookup completed."
-    )
+    print("[DATASET] Baseline lookup completed.")
 
     if baseline_result["has_approved_baseline"]:
+        print("[DATASET] Existing approved baseline is available.")
+    else:
+        print("[DATASET] First approved baseline is not available.")
 
-        print(
-            "[DATASET] Existing approved baseline is available."
+    if is_databricks:
+
+        resolved_data_ref = (
+            preparation.get("data_ref")
+            or state.get("data_ref")
+            or resolve_databricks_data_ref(state)
         )
+
+        if not resolved_data_ref:
+            raise ValueError(
+                "Databricks table reference is missing "
+                "from the identification response."
+            )
 
     else:
+        resolved_data_ref = None
 
-        print(
-            "[DATASET] First approved baseline is not available."
-        )
+    print(
+        "[DATASET] Final data reference:",
+        resolved_data_ref
+    )
 
     return {
-
-        # Dataset identification
         "dataset_id": dataset["dataset_id"],
-
         "dataset_name": dataset["dataset_name"],
-
         "dataset_identification_status": "IDENTIFIED",
-
         "is_new_dataset": is_new_dataset,
 
-        # Incoming dataset
         "standardized_data": preparation["data"],
 
-        "data_ref": (
-            state.get("data_ref")
-            if is_databricks
-            else None
-        ),
+        "data_ref": resolved_data_ref,
 
         "normalization_result": preparation[
             "normalization_result"
         ],
 
-        "profile_result": preparation[
-            "profile_result"
-        ],
+        "profile_result": preparation["profile_result"],
 
         "standardized_schema": preparation["schema"],
 
-        # Approved baseline information
         "has_approved_baseline": baseline_result[
             "has_approved_baseline"
         ],
@@ -749,24 +831,15 @@ def build_identification_response(
             "baseline_message"
         ],
 
-        # Compatibility and approval information
         "dataset_candidates": [],
-
         "approval_required": False,
-
         "approval_type": None,
-
         "approval_status": "NOT_REQUIRED",
-
         "approval_message": "",
-
         "approval_requests": [],
 
-        # Workflow routing
         "current_agent": "DATASET_AGENT",
-
         "next_agent": "SCHEMA_MAPPING_AGENT",
-
         "workflow_status": "IN_PROGRESS",
 
         "errors": state.get("errors", [])
@@ -774,28 +847,10 @@ def build_identification_response(
 
 
 # ============================================================
-# 13. MAIN DATASET IDENTIFICATION AGENT
+# 14. MAIN DATASET IDENTIFICATION AGENT
 # ============================================================
 
 def dataset_agent(state: WorkflowState) -> dict:
-    """
-    Main Dataset Identification Agent.
-
-    Responsibilities:
-
-    1. Prepare incoming dataset information.
-    2. Support FILE_UPLOAD and DATABRICKS_TABLE.
-    3. Identify registered datasets.
-    4. Preserve the registered dataset ID.
-    5. Support analyst dataset selection.
-    6. Register new datasets after approval.
-    7. Retrieve the latest approved baseline.
-    8. Retrieve the approved baseline schema.
-    9. Pass baseline information to Schema Mapping Agent.
-
-    Databricks tables are processed using metadata.
-    Complete Databricks data is never loaded into Pandas.
-    """
 
     print("\n========================================")
     print("DATASET IDENTIFICATION AGENT STARTED")
@@ -804,17 +859,32 @@ def dataset_agent(state: WorkflowState) -> dict:
     try:
 
         # ----------------------------------------------------
-        # A. GET INPUT INFORMATION
+        # A. INPUT DEBUGGING
         # ----------------------------------------------------
 
         source_type = state.get("source_type")
-
         source_name = state.get("source_name")
 
+        incoming_dataset_id = state.get("dataset_id")
+
+        print("[DATASET DEBUG] Incoming state:")
+        print("  Dataset ID:", incoming_dataset_id)
+        print("  Dataset name:", state.get("dataset_name"))
+        print("  Source type:", source_type)
+        print("  Source name:", source_name)
+        print("  Table name:", state.get("table_name"))
+        print("  Data reference:", state.get("data_ref"))
+        print("  Full table name:", state.get("full_table_name"))
+        print("  Catalog:", state.get("catalog"))
+        print("  Schema name:", state.get("schema_name"))
+        print("  Ingestion status:", state.get("ingestion_status"))
+        print(
+            "  Incoming schema columns:",
+            len(state.get("incoming_schema") or [])
+        )
+
         if not source_name:
-            raise ValueError(
-                "Source name is missing."
-            )
+            raise ValueError("Source name is missing.")
 
         if source_type not in [
             "FILE_UPLOAD",
@@ -824,48 +894,36 @@ def dataset_agent(state: WorkflowState) -> dict:
                 f"Unsupported source type: {source_type}"
             )
 
-        print(
-            f"[DATASET] Source type: {source_type}"
-        )
-
-        print(
-            f"[DATASET] Source: {source_name}"
-        )
-
-        incoming_dataset_id = state.get("dataset_id")
-
-        if incoming_dataset_id:
-            print(
-                f"[DATASET] Received dataset ID: "
-                f"{incoming_dataset_id}"
-            )
-
         # ----------------------------------------------------
         # B. PREPARE INCOMING DATASET
         # ----------------------------------------------------
 
+        print("[DATASET] Preparing incoming dataset...")
+
         preparation = prepare_incoming_dataset(state)
 
         standardized_data = preparation["data"]
-
-        normalization_result = preparation[
-            "normalization_result"
-        ]
-
-        profile_result = preparation[
-            "profile_result"
-        ]
-
+        normalization_result = preparation["normalization_result"]
+        profile_result = preparation["profile_result"]
         incoming_schema = preparation["schema"]
 
+        resolved_data_ref = (
+            preparation.get("data_ref")
+            or state.get("data_ref")
+        )
+
+        print("[DATASET] Dataset preparation completed.")
+
         print(
-            "[DATASET] Dataset preparation completed."
+            f"[DATASET] Incoming schema columns: "
+            f"{len(incoming_schema)}"
         )
 
         if source_type == "DATABRICKS_TABLE":
 
             print(
-                "[DATASET] Complete data remains in Databricks."
+                "[DATASET] Prepared Databricks reference:",
+                resolved_data_ref
             )
 
         # ----------------------------------------------------
@@ -874,13 +932,17 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         approval_type = state.get("approval_type")
 
-        approval_status = state.get("approval_status")
+        approval_status = str(
+            state.get("approval_status") or ""
+        ).upper()
 
         selected_option = state.get("selected_option")
 
         # ----------------------------------------------------
         # D. CHECK EXACT SOURCE REGISTRATION
         # ----------------------------------------------------
+
+        print("[DATASET] Checking exact source registration...")
 
         identification = identify_dataset_by_source(
             source_type=source_type,
@@ -890,7 +952,7 @@ def dataset_agent(state: WorkflowState) -> dict:
         registered_dataset = identification.get("dataset")
 
         # ----------------------------------------------------
-        # E. HANDLE APPROVED ASSIGNMENT TO EXISTING DATASET
+        # E. HANDLE APPROVED ASSIGNMENT
         # ----------------------------------------------------
 
         if (
@@ -906,9 +968,7 @@ def dataset_agent(state: WorkflowState) -> dict:
                     "Assignment approved but no dataset was chosen."
                 )
 
-            target = identify_dataset_by_selection(
-                target_id
-            )
+            target = identify_dataset_by_selection(target_id)
 
             assigned_source_type = (
                 "DATABRICKS_TABLE"
@@ -941,79 +1001,102 @@ def dataset_agent(state: WorkflowState) -> dict:
             )
 
         # ----------------------------------------------------
-        # F. VALIDATE DATASET ID RECEIVED FROM INGESTION
+        # F. VALIDATE DATASET ID FROM INGESTION
         # ----------------------------------------------------
+
+        incoming_dataset = None
 
         if incoming_dataset_id:
 
-            incoming_dataset = identify_dataset_by_selection(
-                incoming_dataset_id
+            print(
+                f"[DATASET] Validating incoming ID: "
+                f"{incoming_dataset_id}"
             )
 
-            if registered_dataset:
+            try:
 
-                registered_dataset_id = (
-                    registered_dataset["dataset_id"]
+                incoming_dataset = get_dataset(
+                    incoming_dataset_id
                 )
 
-                if incoming_dataset_id != registered_dataset_id:
+            except Exception as lookup_error:
 
-                    raise ValueError(
-                        "DATASET IDENTITY MISMATCH: "
-                        f"Ingestion supplied {incoming_dataset_id}, "
-                        f"but source registry identifies "
-                        f"{registered_dataset_id}. "
-                        "Workflow stopped to prevent incorrect "
-                        "dataset association."
+                print(
+                    "[DATASET WARNING] Could not resolve incoming "
+                    f"dataset ID: {type(lookup_error).__name__}: "
+                    f"{lookup_error}"
+                )
+
+                incoming_dataset = None
+
+            if incoming_dataset is None:
+
+                print(
+                    "[DATASET WARNING] Incoming dataset ID is not "
+                    "present in the registry."
+                )
+
+                print(
+                    "[DATASET WARNING] Treating it as an unregistered "
+                    "or stale ID. Continuing identification."
+                )
+
+                incoming_dataset_id = None
+
+            else:
+
+                print(
+                    "[DATASET] Incoming dataset exists in registry: "
+                    f"{incoming_dataset.get('dataset_name')}"
+                )
+
+                if registered_dataset:
+
+                    registered_dataset_id = (
+                        registered_dataset["dataset_id"]
+                    )
+
+                    if (
+                        incoming_dataset_id
+                        != registered_dataset_id
+                    ):
+
+                        raise ValueError(
+                            "DATASET IDENTITY MISMATCH: "
+                            f"Ingestion supplied {incoming_dataset_id}, "
+                            f"but source registry identifies "
+                            f"{registered_dataset_id}."
+                        )
+
+                    return build_identification_response(
+                        dataset=registered_dataset,
+                        preparation=preparation,
+                        state=state,
+                        is_new_dataset=False
                     )
 
                 print(
-                    "[DATASET] Ingestion dataset ID matches registry."
+                    "[DATASET WARNING] Dataset ID exists, but no "
+                    "exact source registration was found."
                 )
 
-                return build_identification_response(
-                    dataset=registered_dataset,
-                    preparation=preparation,
-                    state=state,
-                    is_new_dataset=False
-                )
+                if (
+                    approval_type == "DATASET_IDENTIFICATION"
+                    and approval_status == "APPROVED"
+                ):
 
-            # A Databricks source with an unknown registration
-            # must not be silently assigned to another dataset.
-            if source_type == "DATABRICKS_TABLE":
-
-                raise ValueError(
-                    "Ingestion supplied a dataset ID, but the "
-                    f"source '{source_name}' is not registered. "
-                    "Check the dataset registry."
-                )
-
-            # For FILE_UPLOAD, the incoming ID may represent
-            # an analyst-approved logical dataset selection.
-            if (
-                approval_type == "DATASET_IDENTIFICATION"
-                and approval_status == "APPROVED"
-            ):
-
-                print(
-                    "[DATASET] Approved existing dataset selected."
-                )
-
-                return build_identification_response(
-                    dataset=incoming_dataset,
-                    preparation=preparation,
-                    state=state,
-                    is_new_dataset=False
-                )
+                    return build_identification_response(
+                        dataset=incoming_dataset,
+                        preparation=preparation,
+                        state=state,
+                        is_new_dataset=False
+                    )
 
         # ----------------------------------------------------
         # G. HANDLE NEW DATASET REGISTRATION APPROVAL
         # ----------------------------------------------------
 
-        is_new_dataset = state.get(
-            "is_new_dataset",
-            False
-        )
+        is_new_dataset = state.get("is_new_dataset", False)
 
         if (
             approval_type == "DATASET_IDENTIFICATION"
@@ -1046,7 +1129,8 @@ def dataset_agent(state: WorkflowState) -> dict:
             )
 
             print(
-                "[DATASET] New dataset registered successfully."
+                "[DATASET] New dataset registered successfully: "
+                f"{dataset.get('dataset_id')}"
             )
 
             return build_identification_response(
@@ -1112,25 +1196,18 @@ def dataset_agent(state: WorkflowState) -> dict:
         ):
 
             return {
-
+                "dataset_id": None,
+                "dataset_name": None,
                 "dataset_identification_status": "REJECTED",
-
                 "approval_required": False,
-
                 "approval_type": "DATASET_IDENTIFICATION",
-
                 "approval_status": "REJECTED",
-
                 "approval_message": (
                     "Analyst rejected dataset identification."
                 ),
-
                 "current_agent": "DATASET_AGENT",
-
                 "next_agent": "",
-
                 "workflow_status": "FAILED",
-
                 "errors": state.get("errors", [])
             }
 
@@ -1143,8 +1220,7 @@ def dataset_agent(state: WorkflowState) -> dict:
         try:
 
             preview_records = state.get(
-                "preview_records",
-                []
+                "preview_records", []
             )
 
             candidates, schema_matches = (
@@ -1156,16 +1232,20 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         except Exception as search_failure:
 
-            search_error = str(search_failure)
+            search_error = (
+                f"{type(search_failure).__name__}: "
+                f"{str(search_failure)}"
+            )
 
             candidates = []
-
             schema_matches = []
 
             print(
                 "[DATASET] Candidate search unavailable: "
                 f"{search_error}"
             )
+
+            traceback.print_exc()
 
         print(
             f"[DATASET] {len(candidates)} candidate dataset(s) "
@@ -1177,6 +1257,10 @@ def dataset_agent(state: WorkflowState) -> dict:
         # L. REQUEST ANALYST CONFIRMATION
         # ----------------------------------------------------
 
+        print(
+            "[DATASET] Requesting analyst confirmation."
+        )
+
         review_result = request_dataset_confirmation(
             source_type=source_type,
             source_name=source_name,
@@ -1184,23 +1268,16 @@ def dataset_agent(state: WorkflowState) -> dict:
         )
 
         return {
-
             **review_result,
 
             "schema_candidates": schema_matches,
-
             "candidate_search_error": search_error,
-
             "similarity_threshold": SCHEMA_SIMILARITY_THRESHOLD,
 
             "standardized_data": standardized_data,
-
-            "data_ref": state.get("data_ref"),
-
+            "data_ref": resolved_data_ref,
             "normalization_result": normalization_result,
-
             "profile_result": profile_result,
-
             "standardized_schema": incoming_schema,
 
             "errors": state.get("errors", [])
@@ -1210,24 +1287,39 @@ def dataset_agent(state: WorkflowState) -> dict:
 
         errors = list(state.get("errors", []))
 
-        errors.append(
-            f"Dataset Agent Error: {str(error)}"
+        error_message = (
+            f"Dataset Agent Error: "
+            f"{type(error).__name__}: {str(error)}"
         )
 
-        print(
-            f"\n[DATASET ERROR] {str(error)}"
-        )
+        errors.append(error_message)
+
+        print("\n========================================")
+        print("[DATASET ERROR]")
+        print("========================================")
+
+        print("Error type:", type(error).__name__)
+        print("Error message:", str(error))
+        print("Dataset ID:", state.get("dataset_id"))
+        print("Source type:", state.get("source_type"))
+        print("Source name:", state.get("source_name"))
+        print("Data reference:", state.get("data_ref"))
+
+        print("\nFull traceback:")
+        traceback.print_exc()
+
+        print("========================================\n")
 
         return {
-
+            "dataset_id": None,
+            "dataset_name": None,
             "dataset_identification_status": "FAILED",
+            "dataset_candidates": [],
+            "is_new_dataset": None,
 
             "approval_required": False,
-
             "current_agent": "DATASET_AGENT",
-
             "next_agent": "",
-
             "workflow_status": "FAILED",
 
             "errors": errors

@@ -10,19 +10,17 @@ from pipeline.mapping_approval import (
     reject_mapping
 )
 
+from pipeline.snapshot_manager import (
+    save_bronze_snapshot,
+    get_snapshot_info
+)
+
 
 # ============================================================
 # 1. DETECT INPUT SOURCE
 # ============================================================
 
 def is_databricks_source(state):
-    """
-    Identify whether the incoming dataset is a Databricks table.
-
-    Databricks datasets use data_ref.
-    Full records are never downloaded into Pandas here.
-    """
-
     source_type = str(
         state.get("source_type", "")
     ).upper()
@@ -41,18 +39,6 @@ def is_databricks_source(state):
 # ============================================================
 
 def get_approved_baseline(state):
-    """
-    Get the latest approved snapshot and its schema.
-
-    New fields:
-        baseline_snapshot
-        baseline_schema
-        has_approved_baseline
-
-    Backward compatibility:
-        previous_approved_schema
-        previous_approved_snapshot_id
-    """
 
     baseline_snapshot = (
         state.get("baseline_snapshot") or {}
@@ -75,7 +61,6 @@ def get_approved_baseline(state):
         or bool(baseline_schema)
     )
 
-    # An approved baseline must have an ID and a schema.
     if not baseline_snapshot_id or not baseline_schema:
         has_approved_baseline = False
 
@@ -95,16 +80,12 @@ def prepare_incoming_metadata(state):
 
     incoming_schema = state.get("incoming_schema") or []
 
-    incoming_data = state.get("incoming_data")
-
-    if incoming_data is None:
-        incoming_data = state.get("standardized_data")
+    incoming_data = (
+        state.get("incoming_data")
+        or state.get("standardized_data")
+    )
 
     preview_records = state.get("preview_records") or []
-
-    # --------------------------------------------------------
-    # CASE 1: SCHEMA METADATA EXISTS
-    # --------------------------------------------------------
 
     if incoming_schema:
 
@@ -133,24 +114,20 @@ def prepare_incoming_metadata(state):
                     column.get("dtype", "unknown")
                 )
 
-                sample_values = column.get(
-                    "sample_values",
-                    []
-                ) or []
+                sample_values = (
+                    column.get("sample_values") or []
+                )
 
             else:
-
                 raise TypeError(
                     "Incoming schema must contain strings or dictionaries."
                 )
 
             if column_name is None:
-
                 raise ValueError(
                     "Incoming schema contains a column without a name."
                 )
 
-            # Use the small preview to enrich missing samples.
             if not sample_values and preview_records:
 
                 sample_values = [
@@ -162,7 +139,6 @@ def prepare_incoming_metadata(state):
                     )
                 ][:5]
 
-            # For file uploads, use a small DataFrame sample.
             if (
                 not sample_values
                 and incoming_data is not None
@@ -186,10 +162,6 @@ def prepare_incoming_metadata(state):
         return {
             "columns_metadata": columns_metadata
         }
-
-    # --------------------------------------------------------
-    # CASE 2: FILE UPLOAD WITH DATAFRAME
-    # --------------------------------------------------------
 
     if (
         incoming_data is not None
@@ -249,7 +221,6 @@ def apply_mapping_decisions(dataset_id, decisions):
         analyst = decision.get("analyst")
 
         if not analyst:
-
             raise ValueError(
                 "Analyst name is required for mapping decisions."
             )
@@ -278,7 +249,6 @@ def apply_mapping_decisions(dataset_id, decisions):
             )
 
         else:
-
             raise ValueError(
                 f"Unsupported mapping decision: {action}"
             )
@@ -314,9 +284,7 @@ def build_mapping_review_request(mapping_result):
                     "previous_column"
                 ),
 
-                "confidence": mapping.get(
-                    "confidence"
-                ),
+                "confidence": mapping.get("confidence"),
 
                 "name_similarity": mapping.get(
                     "name_similarity"
@@ -363,11 +331,6 @@ def prepare_standardized_schema(incoming_metadata):
 # ============================================================
 
 def prepare_data_outputs(state):
-
-    """
-    Keep Databricks data as a table reference.
-    Never load the full Databricks table into Pandas.
-    """
 
     if is_databricks_source(state):
 
@@ -435,7 +398,135 @@ def prepare_schema_change_summary(
 
 
 # ============================================================
-# 9. MAIN SCHEMA MAPPING AGENT
+# 9. CREATE OR REUSE CURRENT SNAPSHOT
+# ============================================================
+
+def create_or_reuse_current_snapshot(state):
+
+    """
+    Create a new physical snapshot after successful schema mapping.
+
+    Retry safety:
+    If current_snapshot_id already exists in state, reuse it.
+
+    The approved baseline is never modified.
+    """
+
+    dataset_id = state.get("dataset_id")
+
+    if not dataset_id:
+        raise ValueError(
+            "Dataset ID is required to create a snapshot."
+        )
+
+    existing_snapshot_id = state.get(
+        "current_snapshot_id"
+    )
+
+    # --------------------------------------------------------
+    # CASE 1: REUSE EXISTING SNAPSHOT
+    # --------------------------------------------------------
+
+    if existing_snapshot_id:
+
+        print(
+            "\n[SNAPSHOT] Existing current snapshot found. Reusing it."
+        )
+
+        snapshot_info = get_snapshot_info(
+            existing_snapshot_id
+        )
+
+        snapshot_table = (
+            state.get("current_snapshot_table")
+            or snapshot_info.get("snapshot_table")
+        )
+
+        if not snapshot_table:
+            raise ValueError(
+                "Existing current snapshot has no physical table reference."
+            )
+
+        return {
+            "current_snapshot_id": existing_snapshot_id,
+            "current_snapshot_table": snapshot_table,
+            "current_snapshot_status": (
+                snapshot_info.get("approval_status")
+                or snapshot_info.get("status")
+                or "EXISTING"
+            )
+        }
+
+    # --------------------------------------------------------
+    # CASE 2: CREATE NEW SNAPSHOT
+    # --------------------------------------------------------
+
+    # IMPORTANT:
+    # save_bronze_snapshot expects the simple table name.
+    # Do not pass the quoted fully qualified data_ref here.
+
+    source_table = (
+        state.get("table_name")
+        or state.get("source_name")
+    )
+
+    if not source_table:
+        raise ValueError(
+            "Databricks source table name is missing. "
+            "Cannot create current snapshot."
+        )
+
+    print("\n[SNAPSHOT] Creating current Databricks snapshot...")
+    print("[SNAPSHOT] Dataset ID:", dataset_id)
+    print("[SNAPSHOT] Source table:", source_table)
+
+    snapshot_result = save_bronze_snapshot(
+        source_table=source_table,
+        dataset_id=dataset_id
+    )
+
+    if not isinstance(snapshot_result, dict):
+        raise ValueError(
+            "Snapshot manager returned an invalid result."
+        )
+
+    new_snapshot_id = snapshot_result.get(
+        "snapshot_id"
+    )
+
+    new_snapshot_table = snapshot_result.get(
+        "snapshot_table"
+    )
+
+    if not new_snapshot_id:
+        raise ValueError(
+            "Snapshot creation did not return a snapshot ID. "
+            f"Snapshot result: {snapshot_result}"
+        )
+
+    if not new_snapshot_table:
+        raise ValueError(
+            "Snapshot creation did not return a physical snapshot table. "
+            f"Snapshot result: {snapshot_result}"
+        )
+
+    print("\n[SNAPSHOT] Snapshot created successfully.")
+    print("[SNAPSHOT] Snapshot ID:", new_snapshot_id)
+    print("[SNAPSHOT] Physical table:", new_snapshot_table)
+
+    return {
+        "current_snapshot_id": new_snapshot_id,
+        "current_snapshot_table": new_snapshot_table,
+        "current_snapshot_status": (
+            snapshot_result.get("approval_status")
+            or snapshot_result.get("status")
+            or "PENDING_APPROVAL"
+        )
+    }
+
+
+# ============================================================
+# 10. MAIN SCHEMA MAPPING AGENT
 # ============================================================
 
 def schema_mapping_agent(state):
@@ -445,7 +536,6 @@ def schema_mapping_agent(state):
         dataset_id = state.get("dataset_id")
 
         if not dataset_id:
-
             raise ValueError(
                 "Dataset ID is required before schema mapping."
             )
@@ -485,28 +575,15 @@ def schema_mapping_agent(state):
         ]
 
         print("\nDataset ID:", dataset_id)
-
-        print(
-            "Incoming columns:",
-            len(incoming_schema)
-        )
+        print("Incoming columns:", len(incoming_schema))
 
         if has_approved_baseline:
 
             print("\n[BASELINE] Approved baseline found.")
-
-            print(
-                "Baseline snapshot ID:",
-                baseline_snapshot_id
-            )
-
-            print(
-                "Approved schema columns:",
-                len(approved_schema)
-            )
+            print("Baseline snapshot ID:", baseline_snapshot_id)
+            print("Approved schema columns:", len(approved_schema))
 
         else:
-
             print("\n[BASELINE] No approved baseline available.")
 
         # ----------------------------------------------------
@@ -518,7 +595,8 @@ def schema_mapping_agent(state):
             "baseline_snapshot": baseline["baseline_snapshot"],
             "baseline_schema": approved_schema,
             "previous_approved_schema": approved_schema,
-            "previous_approved_snapshot_id": baseline_snapshot_id
+            "previous_approved_snapshot_id": baseline_snapshot_id,
+            "previous_snapshot_id": baseline_snapshot_id
         }
 
         # ====================================================
@@ -539,11 +617,7 @@ def schema_mapping_agent(state):
                 "new_columns": initial_columns,
                 "missing_previous_columns": [],
                 "type_changes": [],
-
-                "total_incoming_columns": len(
-                    incoming_schema
-                ),
-
+                "total_incoming_columns": len(incoming_schema),
                 "total_previous_columns": 0
             }
 
@@ -562,7 +636,6 @@ def schema_mapping_agent(state):
                 **baseline_state,
 
                 "standardized_schema": incoming_schema,
-
                 "schema_change_detected": False,
 
                 "schema_change_summary": {
@@ -570,7 +643,6 @@ def schema_mapping_agent(state):
                     "removed_columns": [],
                     "renamed_columns": [],
                     "type_changes": [],
-
                     "total_new_columns": len(initial_columns),
                     "total_removed_columns": 0,
                     "total_renamed_columns": 0,
@@ -600,7 +672,9 @@ def schema_mapping_agent(state):
         # CASE 2: EXISTING APPROVED DATASET
         # ====================================================
 
-        print("\n[SCHEMA MAPPING] Comparing incoming schema with approved schema.")
+        print(
+            "\n[SCHEMA MAPPING] Comparing incoming schema with approved schema."
+        )
 
         mapping_result = map_columns(
             incoming_metadata=incoming_metadata,
@@ -654,7 +728,6 @@ def schema_mapping_agent(state):
                 **baseline_state,
 
                 "standardized_schema": incoming_schema,
-
                 "schema_change_detected": True,
 
                 "mapping_approval_required": False,
@@ -748,15 +821,33 @@ def schema_mapping_agent(state):
 
         print("\n[SCHEMA MAPPING] Mapping completed successfully.")
 
-        print(
-            "Baseline snapshot:",
-            baseline_snapshot_id
-        )
+        print("Baseline snapshot:", baseline_snapshot_id)
+        print("Schema changes detected:", schema_changed)
 
-        print(
-            "Schema changes detected:",
-            schema_changed
-        )
+        # ----------------------------------------------------
+        # STEP 10: CREATE CURRENT SNAPSHOT
+        # ----------------------------------------------------
+
+        snapshot_state = {}
+
+        if databricks_source:
+
+            snapshot_state = create_or_reuse_current_snapshot(
+                state
+            )
+
+        else:
+
+            # File-based data does not use the Databricks
+            # snapshot manager.
+            print(
+                "\n[SNAPSHOT] File-based source detected. "
+                "Databricks snapshot creation skipped."
+            )
+
+        # ----------------------------------------------------
+        # STEP 11: RETURN STATE TO QUALITY AGENT
+        # ----------------------------------------------------
 
         return {
             "mapping_result": mapping_result,
@@ -764,6 +855,7 @@ def schema_mapping_agent(state):
 
             **data_outputs,
             **baseline_state,
+            **snapshot_state,
 
             "standardized_schema": incoming_schema,
 
@@ -804,7 +896,5 @@ def schema_mapping_agent(state):
             "workflow_status": "FAILED",
             "current_agent": "SCHEMA_MAPPING_AGENT",
             "next_agent": None,
-            "errors": [
-                str(error)
-            ]
+            "errors": [str(error)]
         }

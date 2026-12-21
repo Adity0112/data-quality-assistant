@@ -66,7 +66,6 @@ class ApprovalRequest(BaseModel):
 
     selected_option: Optional[Any] = None
 
-    # Business-key approval information
     candidate_columns: list[str] = Field(default_factory=list)
 
     recommended_key: list[str] = Field(default_factory=list)
@@ -122,6 +121,10 @@ class WorkflowState(TypedDict, total=False):
     catalog: Optional[str]
     schema_name: Optional[str]
     table_name: Optional[str]
+
+    # Databricks physical table reference
+    data_ref: Optional[str]
+    full_table_name: Optional[str]
 
     incoming_data: Any
     incoming_schema: list[dict[str, Any]]
@@ -197,7 +200,11 @@ class WorkflowState(TypedDict, total=False):
     # SNAPSHOT MANAGEMENT
     # --------------------------------------------------------
 
+    snapshot_id: Optional[str]
+
     current_snapshot_id: Optional[str]
+
+    previous_snapshot_id: Optional[str]
 
     previous_approved_snapshot_id: Optional[str]
 
@@ -205,7 +212,6 @@ class WorkflowState(TypedDict, total=False):
 
     snapshot_metadata: dict[str, Any]
 
-    # Physical Databricks snapshot table references
     current_snapshot_table: Optional[str]
 
     previous_snapshot_table: Optional[str]
@@ -214,6 +220,10 @@ class WorkflowState(TypedDict, total=False):
     # --------------------------------------------------------
     # DATA QUALITY VALIDATION
     # --------------------------------------------------------
+
+    quality_findings: list[AgentFinding]
+
+    quality_status: str
 
     quality_results: dict[str, Any]
 
@@ -226,37 +236,26 @@ class WorkflowState(TypedDict, total=False):
     # BUSINESS KEY DISCOVERY AND VALIDATION
     # --------------------------------------------------------
 
-    # Final analyst-approved business key
     approved_business_key: list[str]
 
-    # Selected or validated business-key columns
     business_key_columns: list[str]
 
-    # Discovered candidate columns or candidate combinations
     business_key_candidates: list[Any]
 
-    # Candidate combinations, including composite keys
     business_key_candidate_combinations: list[dict[str, Any]]
 
-    # Results of validating discovered candidates
     business_key_candidate_validation_results: list[dict[str, Any]]
 
-    # Candidates that passed validation
     valid_business_key_candidates: list[dict[str, Any]]
 
-    # LLM or Python recommendation
     business_key_recommendation: dict[str, Any]
 
-    # Analyst approval or rejection decision
     business_key_approval_decision: dict[str, Any]
 
-    # Overall Business Key Agent status
     business_key_status: str
 
-    # Detailed validation results for the selected key
     business_key_validation_results: dict[str, Any]
 
-    # Reason why a key was rejected or needs review
     business_key_rejection_reason: Optional[str]
 
 

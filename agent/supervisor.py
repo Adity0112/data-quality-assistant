@@ -49,20 +49,26 @@ AGENT_FUNCTIONS = {
 }
 
 
+
 # ============================================================
 # 2. SUPERVISOR ENTRY NODE
 # ============================================================
 
 def supervisor_entry(state: WorkflowState):
-    """
-    Determines where workflow execution should begin.
 
-    New workflow:
-        INGESTION_AGENT
+    workflow_status = str(
+        state.get("workflow_status") or ""
+    ).upper()
 
-    Resumed workflow:
-        Agent specified by next_agent.
-    """
+    # Never restart a terminal or paused workflow.
+    if workflow_status in {
+        "WAITING_FOR_APPROVAL",
+        "FAILED",
+        "COMPLETED"
+    }:
+        return {
+            "current_agent": "SUPERVISOR"
+        }
 
     next_agent = state.get("next_agent")
 
@@ -71,8 +77,13 @@ def supervisor_entry(state: WorkflowState):
 
     if next_agent not in AGENT_NODES:
         raise ValueError(
-            f"Invalid next agent: {next_agent}"
+            f"[SUPERVISOR] Invalid next_agent: {next_agent}. "
+            f"Valid agents: {list(AGENT_NODES.keys())}"
         )
+
+    print(
+        f"[SUPERVISOR] Starting workflow at: {next_agent}"
+    )
 
     return {
         "current_agent": "SUPERVISOR",
@@ -86,33 +97,51 @@ def supervisor_entry(state: WorkflowState):
 # ============================================================
 
 def route_workflow(state: WorkflowState):
-    """
-    Routes execution to the next specialist agent.
 
-    Stops when:
-        - Human approval is pending.
-        - Workflow fails.
-        - Workflow is completed.
-    """
+    workflow_status = str(
+        state.get("workflow_status") or ""
+    ).upper()
 
-    workflow_status = state.get("workflow_status")
+    current_agent = state.get("current_agent")
+    next_agent = state.get("next_agent")
 
+    print("\n[SUPERVISOR ROUTER]")
+    print("Current agent:", current_agent)
+    print("Next agent:", next_agent)
+    print("Workflow status:", workflow_status)
+
+    # Stop terminal workflows.
     if workflow_status in {
         "WAITING_FOR_APPROVAL",
         "FAILED",
         "COMPLETED"
     }:
+        print(
+            f"[SUPERVISOR] Stopping: {workflow_status}"
+        )
         return END
 
-    next_agent = state.get("next_agent")
-
+    # Stop if no next agent was specified.
     if not next_agent:
+        print(
+            "[SUPERVISOR] No next agent. Ending workflow."
+        )
         return END
 
+    # Reject invalid routing targets.
     if next_agent not in AGENT_NODES:
-        return END
+        raise ValueError(
+            f"[SUPERVISOR] Invalid routing target: "
+            f"{next_agent}"
+        )
 
-    return AGENT_NODES[next_agent]
+    target_node = AGENT_NODES[next_agent]
+
+    print(
+        f"[SUPERVISOR] Routing to node: {target_node}"
+    )
+
+    return target_node
 
 
 # ============================================================

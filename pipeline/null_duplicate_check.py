@@ -21,8 +21,6 @@ def get_snapshot_data_table(snapshot_id):
     """
     Retrieve the individual Delta table containing
     the actual rows for this snapshot.
-
-    Do not use the central snapshot metadata table here.
     """
 
     snapshot_id = validate_snapshot_id(snapshot_id)
@@ -44,6 +42,12 @@ def get_snapshot_data_table(snapshot_id):
 # ============================================================
 
 def get_snapshot_columns(snapshot_id):
+    """
+    Retrieve original dataset columns.
+
+    Technical ingestion columns such as _rescued_data
+    are excluded from business-data quality checks.
+    """
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
@@ -53,16 +57,22 @@ def get_snapshot_columns(snapshot_id):
         SELECT column_name
         FROM {schema_table}
         WHERE snapshot_id = '{snapshot_id}'
+          AND LOWER(column_name) <> '_rescued_data'
         ORDER BY column_name
     """
 
     rows = execute_query(query)
 
-    columns = [row[0] for row in rows]
+    columns = [
+        row[0]
+        for row in rows
+        if row[0]
+        and str(row[0]).lower() != "_rescued_data"
+    ]
 
     if not columns:
         raise ValueError(
-            f"No schema information found for snapshot: {snapshot_id}"
+            f"No business columns found for snapshot: {snapshot_id}"
         )
 
     return columns
@@ -73,13 +83,16 @@ def get_snapshot_columns(snapshot_id):
 # ============================================================
 
 def check_null_values(snapshot_id):
+    """
+    Check NULL values only in business columns.
+
+    Technical columns such as _rescued_data are excluded.
+    """
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    # Get the correct individual snapshot table.
     snapshot_table = get_snapshot_data_table(snapshot_id)
 
-    # Get only the original business columns.
     columns = get_snapshot_columns(snapshot_id)
 
     null_expressions = []
@@ -133,14 +146,18 @@ def check_null_values(snapshot_id):
             "null_percentage": round(null_percentage, 2)
         })
 
+    total_nulls = sum(
+        item["null_count"]
+        for item in null_results
+    )
+
     return {
         "snapshot_id": snapshot_id,
         "total_rows": total_rows,
+        "total_columns_checked": len(columns),
+        "total_nulls": total_nulls,
         "null_results": null_results,
-        "has_null_values": any(
-            item["null_count"] > 0
-            for item in null_results
-        )
+        "has_null_values": total_nulls > 0
     }
 
 
@@ -149,13 +166,16 @@ def check_null_values(snapshot_id):
 # ============================================================
 
 def check_duplicates(snapshot_id):
+    """
+    Check duplicate business records.
+
+    Technical columns are excluded from comparison.
+    """
 
     snapshot_id = validate_snapshot_id(snapshot_id)
 
-    # Get the correct individual snapshot table.
     snapshot_table = get_snapshot_data_table(snapshot_id)
 
-    # Use original business columns only.
     columns = get_snapshot_columns(snapshot_id)
 
     column_list = ", ".join(
@@ -195,6 +215,7 @@ def check_duplicates(snapshot_id):
     return {
         "snapshot_id": snapshot_id,
         "total_rows": total_rows,
+        "total_columns_checked": len(columns),
         "duplicate_count": duplicate_count,
         "has_duplicates": duplicate_count > 0
     }
@@ -228,6 +249,12 @@ def run_null_duplicate_check(snapshot_id):
 # ============================================================
 
 def compare_latest_snapshot_nulls(source_table=None):
+    """
+    Compare null counts between the latest two snapshots.
+
+    Technical columns are excluded automatically through
+    get_snapshot_columns().
+    """
 
     snapshots = get_latest_snapshots(source_table)
 
