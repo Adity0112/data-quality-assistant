@@ -1,0 +1,20 @@
+[
+    {
+        "dataset_id": "9211da8f-c767-4066-a95e-a77402d2fde8",
+        "dataset_name": "Sales Dataset",
+        "description": "Daily sales data",
+        "source_type": "FILE_UPLOAD",
+        "source_name": "sales.csv",
+        "status": "REGISTERED",
+        "created_at": "2026-12-07T06:55:59.429402+00:00"
+    },
+    {
+        "dataset_id": "c7484618-ccbd-424d-9dd5-c3187d24acb7",
+        "dataset_name": "Customer Dataset",
+        "description": "Customer information",
+        "source_type": "DATABRICKS_TABLE",
+        "source_name": "workspace.default.customers",
+        "status": "REGISTERED",
+        "created_at": "2026-12-07T06:55:59.432402+00:00"
+    }
+]

@@ -1,0 +1,10 @@
+region,sales,quantity,product,order_date
+North,1000,10,Laptop,2026-12-01
+South,2000,20,Mobile,2026-12-02
+East,1500,15,Tablet,2026-12-03
+West,3000,30,Monitor,2026-12-04
+North,2500,25,Keyboard,2026-12-05
+South,1800,18,Mouse,2026-12-06
+East,2200,22,Laptop,2026-12-07
+West,3500,35,Mobile,2026-12-08
+
